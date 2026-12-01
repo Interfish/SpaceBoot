@@ -16,13 +16,9 @@ enum LaunchAttemptOutcome {
 /// - Warm new window: inspects the running app's `AXMenuBar` and presses its localized "New Window" item.
 /// - Custom command: executes inside the user's real login shell (`$SHELL -l -c`) with full `$PATH` and profile.
 final class AppLauncher {
-    /// Exact localized titles for creating a standard new window across common macOS languages.
+    /// Localized titles of the standard "New Window" command across common macOS languages.
     private static let exactNewWindowTitles: Set<String> = [
         "new window",
-        "new browser window",
-        "new editor window",
-        "new finder window",
-        "new terminal window",
         "新建窗口",
         "新增視窗",
         "新規ウインドウ",
@@ -45,33 +41,19 @@ final class AppLauncher {
 
     /// True if `spec` starts a regular app bundle (as opposed to a shell command).
     static func isAppBundleLaunch(_ spec: LaunchConfig) -> Bool {
-        ["app", "chrome_new_window", "cursor_new_window"].contains(spec.kind)
+        spec.kind == "app"
     }
 
     /// Cold-starts the app behind `spec` without activating it, unless it is already running.
     /// Background launches keep a starting app from grabbing focus while SpaceBoot is switching Spaces.
     /// Returns nil when there was nothing to launch (already running, or a shell-command spec).
     func coldLaunchIfNeeded(appId: String, spec: LaunchConfig) -> LaunchAttemptOutcome? {
-        let appPath: String
-        var url: String?
-        switch spec.kind {
-        case "app":
-            appPath = spec.target
-            url = spec.url
-        case "chrome_new_window":
-            appPath = "/Applications/Google Chrome.app"
-            url = spec.target
-        case "cursor_new_window":
-            appPath = "/Applications/Cursor.app"
-        default:
-            return nil
+        guard Self.isAppBundleLaunch(spec),
+              NSRunningApplication.runningApplications(withBundleIdentifier: appId).isEmpty else { return nil }
+        guard let appURL = resolveApplicationURL(appId: appId, preferredPath: spec.target) else {
+            return .failed("Application not found for \(appId) (\(spec.target))")
         }
-
-        guard NSRunningApplication.runningApplications(withBundleIdentifier: appId).isEmpty else { return nil }
-        guard let appURL = resolveApplicationURL(appId: appId, preferredPath: appPath) else {
-            return .failed("Application not found for \(appId) (\(appPath))")
-        }
-        return coldLaunchViaLaunchServices(appURL: appURL, optionalURL: url, activates: false)
+        return coldLaunchViaLaunchServices(appURL: appURL, optionalURL: spec.url, activates: false)
     }
 
     /// Launches a missing window for `appId` using `spec`.
@@ -83,25 +65,8 @@ final class AppLauncher {
         case "app":
             return launchAppWindow(appId: appId, appPath: spec.target, optionalURL: spec.url, appAlreadyHasWindow: appAlreadyHasWindow)
 
-        // Legacy profile compatibility: normalize older recorded kinds transparently to universal launch.
-        case "chrome_new_window":
-            let url = spec.target.trimmingCharacters(in: .whitespacesAndNewlines)
-            return launchAppWindow(
-                appId: appId,
-                appPath: "/Applications/Google Chrome.app",
-                optionalURL: url.isEmpty ? nil : url,
-                appAlreadyHasWindow: appAlreadyHasWindow
-            )
-
-        case "cursor_new_window":
-            return launchAppWindow(appId: appId, appPath: "/Applications/Cursor.app", optionalURL: nil, appAlreadyHasWindow: appAlreadyHasWindow)
-
-        case "cursor_uri":
-            let escaped = spec.target.replacingOccurrences(of: "'", with: "'\\''")
-            return launchInLoginShell(command: "cursor --file-uri '\(escaped)'")
-
         default:
-            return .failed("Unsupported launch kind: \(spec.kind)")
+            return .failed("Unsupported launch kind '\(spec.kind)' (supported: app, command); re-record the profile")
         }
     }
 
@@ -149,7 +114,7 @@ final class AppLauncher {
             }
 
             // If the app is running with 0 open windows (e.g., all windows closed with Cmd+W),
-            // opening via LaunchServices reopens its default main window (Finder, Mail, WeChat, Activity Monitor, etc.).
+            // opening via LaunchServices reopens its default main window, just like clicking its Dock icon.
             if !appAlreadyHasWindow {
                 SpaceBootLogger.log("AppLauncher: no New Window menu item found for \(appURL.lastPathComponent) (0 open windows); reopening via LaunchServices")
                 return coldLaunchViaLaunchServices(appURL: appURL, optionalURL: nil)
@@ -223,10 +188,15 @@ final class AppLauncher {
             }
         }
 
-        // Pass 1: Exact localized "New Window" match (handles Chrome Cmd+N, Cursor/VS Code Cmd+Shift+N, Safari, Finder, Terminal, etc.).
+        // Pass 1: The localized "New Window" command itself, then an English "New <Something> Window" variant
+        // (whatever an app calls its kind of window), whichever shortcut it uses.
+        let isExactNewWindow: (String) -> Bool = { Self.exactNewWindowTitles.contains($0) }
         if let exact = menuItems.first(where: { entry in
             let normalized = normalizeMenuTitle(entry.title)
-            return Self.exactNewWindowTitles.contains(normalized) && !containsExcludedKeyword(normalized)
+            return isExactNewWindow(normalized) && !containsExcludedKeyword(normalized)
+        }) ?? menuItems.first(where: { entry in
+            let normalized = normalizeMenuTitle(entry.title)
+            return isNewKindOfWindow(normalized) && !containsExcludedKeyword(normalized)
         }) {
             let targetElement = resolveLeafMenuItem(exact.element)
             let targetTitle = copyAXString(targetElement, kAXTitleAttribute) ?? exact.title
@@ -266,7 +236,7 @@ final class AppLauncher {
         return items
     }
 
-    /// If a menu item (like Terminal.app's `Shell -> New Window`) opens a submenu of profiles,
+    /// If a "New Window" menu item opens a submenu (for example, a list of profiles to open the window with),
     /// resolves the submenu's Cmd+N item or first enabled leaf item so AXPress actually opens a window.
     private func resolveLeafMenuItem(_ item: AXUIElement) -> AXUIElement {
         let subItems = directMenuItems(of: item).filter {
@@ -277,6 +247,12 @@ final class AppLauncher {
             (copyAXString($0, kAXMenuItemCmdCharAttribute) ?? "").caseInsensitiveCompare("N") == .orderedSame
         }
         return resolveLeafMenuItem(cmdN ?? subItems[0])
+    }
+
+    /// "new <word> window", e.g. a browser's, editor's or file manager's own name for a new window.
+    private func isNewKindOfWindow(_ normalizedTitle: String) -> Bool {
+        let words = normalizedTitle.split(separator: " ")
+        return words.count == 3 && words[0] == "new" && words[2] == "window"
     }
 
     private func normalizeMenuTitle(_ raw: String) -> String {

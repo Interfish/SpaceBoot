@@ -442,7 +442,7 @@ final class WindowController {
     // MARK: - Verified Cross-Display Window Frame & Z-Order
 
     /// Sets window frame using position -> size -> position -> size and verifies arrival
-    /// (retrying if Chromium/Electron snaps back asynchronously during startup, and stopping early
+    /// (retrying if an app snaps its window back asynchronously during startup, and stopping early
     /// if macOS clamps the window to the exact same bounds on the target Space).
     @discardableResult
     func setWindowFrameVerified(windowId: Int, pid: pid_t, frame: WindowRect, targetSpaceId: Int? = nil) -> Bool {
@@ -1178,8 +1178,8 @@ final class WindowController {
         }
     }
 
-    /// Applies `frame` until the window shows up on `spaceId`. Chromium/Electron windows often ignore the first
-    /// cross-display move (Chrome needed 2–3 tries in the logs), so the frame is re-applied until it sticks.
+    /// Applies `frame` until the window shows up on `spaceId`. Some apps (commonly Chromium/Electron-based ones)
+    /// ignore the first cross-display move, so the frame is re-applied until it sticks.
     private func moveWindow(_ windowId: Int, pid: pid_t, to frame: WindowRect, joining spaceId: Int, sizeFirst: Bool) -> Bool {
         let deadline = Date().addingTimeInterval(SpaceBootConfig.relocationJoinTimeoutSeconds)
         var attempts = 0
@@ -1203,7 +1203,8 @@ final class WindowController {
         return "now \(frame) sp=\(inspector.spaceIds(forWindow: windowId))"
     }
 
-    /// Chromium/Electron apps animate — and may drop — frame changes while "AXEnhancedUserInterface" is on (some
+    /// Some apps (commonly Chromium/Electron-based ones) animate — and may drop — frame changes while
+    /// "AXEnhancedUserInterface" is on (some
     /// accessibility tools turn it on), so, like other window managers, switch it off around a move. Returns the undo.
     private func disableEnhancedUserInterface(pid: pid_t) -> () -> Void {
         let app = AXUIElementCreateApplication(pid)

@@ -13,6 +13,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private lazy var orderWindowController = HotkeyOrderWindowController()
     private let hotKeyManager = HotKeyManager()
     private let notifications = NotificationService()
+    private let loginItems = LoginItemService()
     private let interactiveSwitchQueue = DispatchQueue(label: "com.spaceboot.interactive-switch", qos: .userInteractive)
 
     private var statusItem: NSStatusItem!
@@ -50,6 +51,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         SpaceBootLogger.log("SpaceBoot launched. AXIsProcessTrusted=\(AXIsProcessTrusted())")
         notifications.configure()
+        loginItems.applyDefaultOnFirstLaunch()
         registerDistributedCommands()
         syncHotKeysState()
     }
@@ -296,6 +298,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hotKeyToggle.state = hotKeysEnabled ? .on : .off
         menu.addItem(hotKeyToggle)
 
+        let loginItem = NSMenuItem(title: "Launch at Login", action: #selector(handleToggleLaunchAtLogin), keyEquivalent: "")
+        loginItem.target = self
+        loginItem.state = loginItems.isEnabled ? .on : (loginItems.needsApproval ? .mixed : .off)
+        menu.addItem(loginItem)
+
         menu.addItem(.separator())
 
         if !AXIsProcessTrusted() {
@@ -351,6 +358,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func handleToggleHotKeys() {
         hotKeysEnabled.toggle()
         syncHotKeysState()
+    }
+
+    @objc private func handleToggleLaunchAtLogin() {
+        // A login item switched off in System Settings can only be re-allowed there.
+        if loginItems.needsApproval {
+            loginItems.openSystemSettings()
+            return
+        }
+        if !loginItems.setEnabled(!loginItems.isEnabled) {
+            showErrorAlert(
+                title: "Launch at Login",
+                message: "macOS did not accept the change. You can manage SpaceBoot under System Settings → General → Login Items."
+            )
+        }
     }
 
     @objc private func handleNewProfile() {
@@ -475,8 +496,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 .joined(separator: " + ")
             sendNotification(
                 title: "SpaceBoot Recorded",
-                body: "\"\(profile.name)\" saved \(profile.totalWindowCount) windows — \(detail)"
+                body: "\"\(profile.name)\" saved \(profile.totalWindowCount) windows — \(detail)\n\(profile.appSummary)"
             )
+            SpaceBootLogger.log("Recorded apps for '\(profile.name)': \(profile.appSummary)")
             applyHotkeyOrder(profile.resolvedHotkeyOrder, of: profile, liveSlots: recorded.liveSlots)
         } catch {
             SpaceBootLogger.log("Record error: \(error.localizedDescription)")

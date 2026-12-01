@@ -100,6 +100,7 @@ make run
 | **Record Current Layout (Overwrite)** | Updates an existing profile while preserving custom `launch` overrides and hotkey order. |
 | **Edit Hotkey Order…** | Opens a drag-and-drop floating window to customize the profile's `⌥1`–`⌥9` Space order. |
 | **Edit Profile JSON…** | Opens the profile JSON in your default editor for fine-tuning or custom launch commands. |
+| **Launch at Login** | Starts SpaceBoot when you log in. On by default once installed in `/Applications`; switch it off here or under **System Settings → General → Login Items**. |
 
 ### Global Keyboard Shortcuts
 
@@ -219,6 +220,7 @@ git push origin v0.1.0
 | `Sources/SymbolicHotKeys.swift` | Reads user Mission Control shortcuts from `com.apple.symbolichotkeys.plist` |
 | `Sources/StatusBarIcon.swift` | Vector CoreGraphics menu bar template icon + busy animation frames |
 | `Sources/NotificationService.swift` | Native `UNUserNotificationCenter` delivery using SpaceBoot's own App Icon |
+| `Sources/LoginItemService.swift` | Launch at Login via `SMAppService.mainApp` (default on, user-toggleable) |
 | `Sources/Models.swift` | Profile JSON schema, runtime snapshot types, and configuration constants |
 | `Sources/Logger.swift` | Lightweight rotating log writer (`~/.config/spaceboot/spaceboot.log`) |
 

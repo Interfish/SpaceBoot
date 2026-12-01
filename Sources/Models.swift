@@ -54,6 +54,9 @@ enum SpaceBootConfig {
     static let relocationJoinTimeoutSeconds: TimeInterval = 3.0
     static let userIdleBeforeSwitchSeconds: TimeInterval = 1.0
     static let promptNudgeDelaySeconds: TimeInterval = 2.0
+    /// Matching a recorded title hint counts like 300px of size difference (or 1200px of position difference)
+    /// when deciding which of an app's recorded windows a live window is. See `BootSession.mismatchScore`.
+    static let titleHintMatchBonus = 600
 
     /// macOS system/daemon processes excluded from recorded workspace layouts.
     static let ignoredBundleIds: Set<String> = [
@@ -186,6 +189,23 @@ struct SpaceBootProfile: Codable {
 
     var totalSpaceCount: Int {
         displays.reduce(0) { $0 + $1.requiredSpaceCount }
+    }
+
+    /// Recorded apps in recording order with window counts ("Mail, Browser ×4, …"), so a missing or
+    /// doubled app is obvious right after recording.
+    var appSummary: String {
+        var counts: [String: Int] = [:]
+        var names: [String] = []
+        for window in displays.flatMap({ $0.spaces.flatMap(\.windows) }) {
+            if counts[window.appName] == nil {
+                names.append(window.appName)
+            }
+            counts[window.appName, default: 0] += 1
+        }
+        return names.map { name in
+            let count = counts[name] ?? 1
+            return count > 1 ? "\(name) ×\(count)" : name
+        }.joined(separator: ", ")
     }
 }
 

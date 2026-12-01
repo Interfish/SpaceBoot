@@ -108,8 +108,8 @@ final class BootSlot {
 /// 2. A single executor — the only code that switches Spaces or moves windows — places each window as soon as it is
 ///    ready. Windows that opened on the wrong Space are relocated (`WindowController.relocateWindow`), so a slow app
 ///    no longer lands on whatever Space happens to be visible when it finally opens.
-/// 3. Once the fast apps are done, control returns to the user. Slow or login-gated apps (e.g. WeChat waiting for
-///    "Enter WeChat") keep being watched in the background and are placed whenever their window shows up.
+/// 3. Once the fast apps are done, control returns to the user. Slow or login-gated apps (e.g. one waiting for the
+///    user to confirm a login) keep being watched in the background and are placed whenever their window shows up.
 ///
 /// Apps whose display has several Desktops but no helper display to bounce through (single display, or every
 /// other display in fullscreen) are instead launched on their own Space, which is held until their window opens.
@@ -773,16 +773,17 @@ final class BootSession {
             }
         }
 
-        // Pass 2: Reuse unclaimed open windows across managed Spaces (or FullscreenGroup member slots).
-        for slot in slots where slot.isOpen {
-            guard let stray = windows.first(where: { win in
-                guard !claimedIds.contains(win.windowId) && win.appId == slot.appId else { return false }
-                let allowedOnDesktop = win.spaceIds.contains(where: managedSpaceIds.contains)
-                let allowedInFs = slot.isFullScreenMember && fullScreenWindowIds.contains(win.windowId)
-                guard allowedOnDesktop || allowedInFs else { return false }
-                return canReach(slot, from: win, displays: displays) &&
-                    controller.isLikelyMainWindow(win, expectedFrame: slot.record.frame)
-            }) else { continue }
+        // Pass 2: Reuse unclaimed open windows across managed Spaces (or FullscreenGroup member slots), each for
+        // the recorded window it resembles most.
+        let strays = windows.filter { !claimedIds.contains($0.windowId) }
+        let reuse = assignByResemblance(slots.filter(\.isOpen), to: strays) { slot, win in
+            let allowedOnDesktop = win.spaceIds.contains(where: managedSpaceIds.contains)
+            let allowedInFs = slot.isFullScreenMember && fullScreenWindowIds.contains(win.windowId)
+            guard allowedOnDesktop || allowedInFs else { return false }
+            return canReach(slot, from: win, displays: displays) &&
+                controller.isLikelyMainWindow(win, expectedFrame: slot.record.frame)
+        }
+        for (slot, stray) in reuse {
             SpaceBootLogger.log("Reusing open wid=\(stray.windowId) (\(stray.appName)) from sp=\(stray.spaceIds) for \(slot.label)")
             bind(slot, to: stray, verified: stray.spaceIds.contains(where: visibleIds.contains))
         }
@@ -816,29 +817,57 @@ final class BootSession {
     }
 
     private func matchSlots(_ group: [BootSlot], to live: [LiveWindowInfo]) -> [(BootSlot, LiveWindowInfo)] {
-        var used: Set<Int> = []
-        var matched: [ObjectIdentifier: LiveWindowInfo] = [:]
+        assignByResemblance(group, to: live) { slot, win in
+            controller.isLikelyMainWindow(win, expectedFrame: slot.record.frame)
+        }
+    }
 
-        // Title hints first (exact window identity), then any plausible main window of the same app.
-        for slot in group {
-            guard let hint = slot.record.titleHint, !hint.isEmpty,
-                  let found = live.first(where: { win in
-                      guard !used.contains(win.windowId), win.appId == slot.appId else { return false }
-                      let title = controller.inspectAXWindow(windowId: win.windowId, pid: win.pid)?.title ?? win.title
-                      return title.localizedCaseInsensitiveContains(hint)
-                  }) else { continue }
-            matched[ObjectIdentifier(slot)] = found
-            used.insert(found.windowId)
+    /// Pairs open slots with live windows of the same app, most alike first (see `mismatchScore`), so an app with
+    /// several recorded windows gets each live window put in the place it resembles — not simply the first one.
+    private func assignByResemblance(
+        _ candidates: [BootSlot],
+        to windows: [LiveWindowInfo],
+        isEligible: (BootSlot, LiveWindowInfo) -> Bool
+    ) -> [(BootSlot, LiveWindowInfo)] {
+        var titles: [Int: String] = [:]
+        var pairs: [(slot: BootSlot, win: LiveWindowInfo, score: Int)] = []
+        for slot in candidates {
+            for win in windows where win.appId == slot.appId && isEligible(slot, win) {
+                let title = titles[win.windowId] ?? windowTitle(win)
+                titles[win.windowId] = title
+                pairs.append((slot, win, mismatchScore(slot, win, title: title)))
+            }
         }
-        for slot in group where matched[ObjectIdentifier(slot)] == nil {
-            guard let found = live.first(where: {
-                !used.contains($0.windowId) && $0.appId == slot.appId &&
-                    controller.isLikelyMainWindow($0, expectedFrame: slot.record.frame)
-            }) else { continue }
-            matched[ObjectIdentifier(slot)] = found
-            used.insert(found.windowId)
+        pairs.sort { $0.score != $1.score ? $0.score < $1.score : $0.slot.order < $1.slot.order }
+
+        var usedSlots: Set<ObjectIdentifier> = []
+        var usedWindows: Set<Int> = []
+        var assigned: [(BootSlot, LiveWindowInfo)] = []
+        for pair in pairs where !usedSlots.contains(ObjectIdentifier(pair.slot)) && !usedWindows.contains(pair.win.windowId) {
+            usedSlots.insert(ObjectIdentifier(pair.slot))
+            usedWindows.insert(pair.win.windowId)
+            assigned.append((pair.slot, pair.win))
         }
-        return group.compactMap { slot in matched[ObjectIdentifier(slot)].map { (slot, $0) } }
+        return assigned
+    }
+
+    /// How unlike a slot's recorded window a live window looks (lower = more alike). Size weighs most: people
+    /// rarely resize a window, while windows do wander between displays and Spaces. A matching title hint
+    /// outweighs a different position but not a clearly different size, because mail clients, browsers and
+    /// editors retitle their windows with whatever they currently show.
+    private func mismatchScore(_ slot: BootSlot, _ win: LiveWindowInfo, title: String) -> Int {
+        let recorded = slot.record.frame
+        let sizeDelta = abs(recorded.width - win.frame.width) + abs(recorded.height - win.frame.height)
+        let positionDelta = abs(recorded.x - win.frame.x) + abs(recorded.y - win.frame.y)
+        var score = sizeDelta * 2 + positionDelta / 2
+        if let hint = slot.record.titleHint, !hint.isEmpty, title.localizedCaseInsensitiveContains(hint) {
+            score -= SpaceBootConfig.titleHintMatchBonus
+        }
+        return score
+    }
+
+    private func windowTitle(_ win: LiveWindowInfo) -> String {
+        controller.inspectAXWindow(windowId: win.windowId, pid: win.pid)?.title ?? win.title
     }
 
     /// Binds main windows that appeared since the boot started — no matter how late, or on which Space — to open
@@ -877,18 +906,16 @@ final class BootSession {
         if let requested = open.first(where: { $0.requestInFlightUntil.map { now < $0 } ?? false }) {
             return requested
         }
-        // Otherwise prefer the slot whose Space already hosts the window (no relocation), then a title match.
-        if let sameSpace = open.first(where: { win.spaceIds.contains($0.targetSpaceId) }) {
-            return sameSpace
-        }
-        let title = controller.inspectAXWindow(windowId: win.windowId, pid: win.pid)?.title ?? win.title
-        if !title.isEmpty, let byTitle = open.first(where: { slot in
-            guard let hint = slot.record.titleHint, !hint.isEmpty else { return false }
-            return title.localizedCaseInsensitiveContains(hint)
-        }) {
-            return byTitle
-        }
-        return open[0]
+        // Otherwise prefer slots whose Space already hosts the window (no relocation), and among those the one
+        // the window resembles most (apps usually reopen windows at their last frame).
+        let sameSpace = open.filter { win.spaceIds.contains($0.targetSpaceId) }
+        let pool = sameSpace.isEmpty ? open : sameSpace
+        let title = windowTitle(win)
+        return pool.min { lhs, rhs in
+            let l = mismatchScore(lhs, win, title: title)
+            let r = mismatchScore(rhs, win, title: title)
+            return l != r ? l < r : lhs.order < rhs.order
+        } ?? open[0]
     }
 
     private func bind(_ slot: BootSlot, to win: LiveWindowInfo, verified: Bool) {
@@ -1172,7 +1199,7 @@ final class BootSession {
 
     /// Bound windows that dropped out of the window list:
     /// - closed: a launched window closing soon after launch is a startup window handing over to the real one
-    ///   (Electron preloaders, login windows), so its slot waits for the replacement; one that closes before
+    ///   (preloader or login windows), so its slot waits for the replacement; one that closes before
     ///   placement just frees its slot;
     /// - still existing (minimized or hidden by the user): after a short grace it is left where it is.
     private func reapMissingWindows(byId: [Int: LiveWindowInfo], now: Date) {
@@ -1193,7 +1220,7 @@ final class BootSession {
                     SpaceBootLogger.log("wid=\(wid) of \(slot.label) closed before placement; waiting for another window")
                 }
                 unbind(slot)
-                // Some apps briefly order their window out and back in under the same ID (Prisma did during login),
+                // Some apps briefly order their window out and back in under the same ID (e.g. during a login),
                 // so a returning window must be bindable again like a fresh arrival.
                 claimedIds.remove(wid)
                 baselineIds.remove(wid)
@@ -1209,7 +1236,7 @@ final class BootSession {
         }
     }
 
-    /// Re-snaps launched apps that move themselves after startup (e.g. Electron's `center()`) and re-places
+    /// Re-snaps launched apps that move themselves after startup (e.g. re-centering their window) and re-places
     /// windows that wandered off their Space.
     private func guardPlacedSlots(byId: [Int: LiveWindowInfo], visible: [String: Int], idle: Bool, now: Date) -> Bool {
         for slot in slots where isGuarded(slot, now: now) {
@@ -1268,7 +1295,7 @@ final class BootSession {
                     SpaceBootLogger.log("No window appeared for \(slot.label) after \(slot.windowRequests) request(s); giving up on it")
                     slot.gaveUp = true
                 } else {
-                    // No main window at all yet: the app may be behind a prompt (e.g. a logged-out WeChat). Stop
+                    // No main window at all yet: the app may be behind a prompt (e.g. waiting for a login). Stop
                     // asking, but keep waiting for its window.
                     SpaceBootLogger.log("No window yet for \(slot.label) after \(slot.windowRequests) request(s); waiting for the app to open one")
                     slot.allowWindowRequests = false
@@ -1301,7 +1328,7 @@ final class BootSession {
     // MARK: - Login / Splash Prompts
 
     /// Apps are cold-launched in the background, which can leave a login prompt hidden behind other windows
-    /// (e.g. WeChat's "Enter WeChat"). Once a waiting app shows only non-main windows for a moment, raise its
+    /// (e.g. a login confirmation). Once a waiting app shows only non-main windows for a moment, raise its
     /// prompt so the user can act on it.
     @discardableResult
     private func nudgeBlockedApps(windows: [LiveWindowInfo], visibleIds: Set<Int>, force: Bool) -> Bool {
