@@ -146,6 +146,10 @@ final class BootSession {
     private var claimedIds: Set<Int> = []
     private var rejectedIds: Set<Int> = []
     private var runningAtStart: Set<String> = []
+    /// Subset of `runningAtStart` that already showed at least one main window when boot began.
+    /// Running apps with zero main windows (e.g. closed with Cmd+W or still on a login/startup splash) are woken
+    /// once and then follow the same first-window wait as cold launches instead of being treated as ready.
+    private var readyAtStart: Set<String> = []
     private var lastArrivalAt: [String: Date] = [:]
     private var promptSince: [String: Date] = [:]
     private var promptNudges: [String: Int] = [:]
@@ -155,7 +159,8 @@ final class BootSession {
 
     // Shared with the cold-launch thread.
     private let stateLock = NSLock()
-    private var coldLaunchedAt: [String: Date] = [:]
+    /// Timestamp when SpaceBoot cold-launched or woke up an app that had no main window yet.
+    private var launchStartedAt: [String: Date] = [:]
     private var queuedColdLaunches: Set<String> = []
     private var failedLaunches: Set<String> = []
     private var cancelled = false
@@ -354,7 +359,7 @@ final class BootSession {
         // (switching back to it afterwards is not possible with Desktop shortcuts).
         let mayIntrude = idle && (!isBackground || displays.allSatisfy { $0.desktopSpaceIds.contains($0.currentSpaceId) })
 
-        expireSlots(now: now)
+        expireSlots(now: now, windows: windows)
         reapMissingWindows(byId: byId, now: now)
         if guardPlacedSlots(byId: byId, visible: visible, idle: idle, now: now) { return true }
         bindNewWindows(windows, displays: displays, visibleIds: visibleIds)
@@ -475,10 +480,19 @@ final class BootSession {
             return deferredApps.contains(slot.appId) && !isBackground && slot.windowRequests == 0
         }
         guard slot.windowRequests < SpaceBootConfig.maxWindowRequestsPerSlot else { return false }
-        if runningAtStart.contains(slot.appId) { return true }
-        // Cold-launched: ask for extra windows only after its main window showed (and restored windows had a moment).
-        guard let arrived = lastArrivalAt[slot.appId] else { return false }
-        return now.timeIntervalSince(arrived) >= SpaceBootConfig.postReadyGraceSeconds
+        // App already had a main window when boot began: ready for New Window requests immediately.
+        if readyAtStart.contains(slot.appId) { return true }
+        // Once an app's first main window has arrived during boot, wait briefly for self-restored windows,
+        // then ask for any remaining slots.
+        if let arrived = lastArrivalAt[slot.appId] {
+            return now.timeIntervalSince(arrived) >= SpaceBootConfig.postReadyGraceSeconds
+        }
+        // Running at start with no main window yet (closed with Cmd+W, or showing a login/startup prompt):
+        // wake it once on its first open slot, then wait for its main window like a cold launch.
+        stateLock.lock()
+        let alreadyWoken = launchStartedAt[slot.appId] != nil
+        stateLock.unlock()
+        return runningAtStart.contains(slot.appId) && !alreadyWoken
     }
 
     /// The busy phase lasts while SpaceBoot has work it can finish soon. Apps slower than
@@ -487,7 +501,7 @@ final class BootSession {
         let now = Date()
         stateLock.lock()
         let launchesQueued = !queuedColdLaunches.isEmpty
-        let launched = coldLaunchedAt
+        let launched = launchStartedAt
         stateLock.unlock()
         if launchesQueued { return true }
 
@@ -518,7 +532,7 @@ final class BootSession {
         guard let wid = slot.windowId, slot.placedAt != nil, !preexistingIds.contains(wid) else { return false }
         if isGuarded(slot, now: now) { return true }
         stateLock.lock()
-        let launchedAt = coldLaunchedAt[slot.appId]
+        let launchedAt = launchStartedAt[slot.appId]
         stateLock.unlock()
         guard let launchedAt else { return false }
         return now < launchedAt.addingTimeInterval(SpaceBootConfig.handoverWatchSeconds)
@@ -608,7 +622,7 @@ final class BootSession {
                 let outcome = launcher.coldLaunchIfNeeded(appId: slot.appId, spec: slot.record.launch!)
 
                 stateLock.lock()
-                coldLaunchedAt[slot.appId] = Date()
+                launchStartedAt[slot.appId] = Date()
                 queuedColdLaunches.remove(slot.appId)
                 if case .failed? = outcome {
                     failedLaunches.insert(slot.appId)
@@ -637,6 +651,7 @@ final class BootSession {
         }
         let wasRunning = AppLauncher.isAppBundleLaunch(spec)
             && !NSRunningApplication.runningApplications(withBundleIdentifier: slot.appId).isEmpty
+        let isWakeUp = wasRunning && !readyAtStart.contains(slot.appId) && lastArrivalAt[slot.appId] == nil
 
         // Show the target Space and focus its display, so the new window opens right there.
         guard controller.switchDisplay(slot.displayUUID, toSpaceId: slot.targetSpaceId) else {
@@ -650,26 +665,47 @@ final class BootSession {
             SpaceBootLogger.log("Window request for \(slot.label) postponed: could not switch to its Space")
             return
         }
-        slot.windowRequests += 1
+        if !isWakeUp {
+            slot.windowRequests += 1
+        }
         // A New Window answers within seconds; a launch or shell command may take much longer to open its window.
         slot.requestInFlightUntil = Date().addingTimeInterval(
             wasRunning ? SpaceBootConfig.windowRequestRetrySeconds : SpaceBootConfig.foregroundWaitPerAppSeconds
         )
-        let before = Set(inspector.listAllUserWindows().filter { $0.appId == slot.appId }.map(\.windowId))
-        if !wasRunning {
+        let appWindows = inspector.listAllUserWindows().filter { $0.appId == slot.appId }
+        let before = Set(appWindows.map(\.windowId))
+        let appHasMain = hasMainWindow(for: slot.appId, expectedFrame: slot.record.frame, in: appWindows)
+        if !wasRunning || isWakeUp {
             stateLock.lock()
-            coldLaunchedAt[slot.appId] = Date()
+            launchStartedAt[slot.appId] = Date()
             stateLock.unlock()
         }
 
-        switch launcher.launchWindow(appId: slot.appId, spec: spec, appAlreadyHasWindow: !before.isEmpty) {
+        switch launcher.launchWindow(appId: slot.appId, spec: spec, appAlreadyHasMainWindow: appHasMain) {
         case .triggered:
-            SpaceBootLogger.log("Requested window #\(slot.windowRequests) for \(slot.label)\(wasRunning ? "" : " (launch)")")
+            let tag = !wasRunning ? " (launch)" : (isWakeUp ? " (wake)" : "")
+            SpaceBootLogger.log("Requested window #\(max(slot.windowRequests, 1)) for \(slot.label)\(tag)")
             // A running app answers quickly: wait while the Space is still showing so its window lands in place directly.
             guard wasRunning, let win = waitForNewWindow(of: slot, excluding: before) else { return }
             bind(slot, to: win, verified: true)
+            if lastArrivalAt[win.appId] == nil {
+                lastArrivalAt[win.appId] = Date()
+            }
             SpaceBootLogger.log("Ready: wid=\(win.windowId) (\(win.appName)) answered the request on sp=\(win.spaceIds) -> \(slot.label)")
             place(slot, allowSwitch: false)
+        case .reopened:
+            readyAtStart.remove(slot.appId)
+            stateLock.lock()
+            if launchStartedAt[slot.appId] == nil {
+                launchStartedAt[slot.appId] = Date()
+            }
+            stateLock.unlock()
+            SpaceBootLogger.log("Reopened \(slot.record.appName) via LaunchServices for \(slot.label); waiting for its main window")
+            // On multi-display, release immediately so other apps aren't stalled behind a login/splash prompt;
+            // on single-display (no helper), keep requestInFlightUntil so heldDisplays holds this Space briefly.
+            if hasHelper(for: slot.displayUUID, displays: inspector.listDisplays()) {
+                slot.requestInFlightUntil = nil
+            }
         case .singleWindowAlreadyOpen:
             adoptOnlyWindow(for: slot)
         case .failed(let reason):
@@ -697,17 +733,46 @@ final class BootSession {
     private func adoptOnlyWindow(for slot: BootSlot) {
         let displays = inspector.listDisplays()
         let visibleIds = Set(displays.map(\.currentSpaceId))
-        guard let win = inspector.listAllUserWindows().first(where: { win in
-            win.appId == slot.appId && !claimedIds.contains(win.windowId) && !rejectedIds.contains(win.windowId) &&
+        let appWindows = inspector.listAllUserWindows().filter { $0.appId == slot.appId }
+        if let win = appWindows.first(where: { win in
+            !claimedIds.contains(win.windowId) && !rejectedIds.contains(win.windowId) &&
                 canReach(slot, from: win, displays: displays) &&
                 controller.isLikelyMainWindow(win, expectedFrame: slot.record.frame)
-        }) else {
-            SpaceBootLogger.log("\(slot.record.appName) is a single-window app whose window is already used; skipping \(slot.label)")
-            slot.gaveUp = true
+        }) {
+            SpaceBootLogger.log("\(slot.record.appName) is a single-window app; moving its open window wid=\(win.windowId) to \(slot.label)")
+            let isVisible = win.spaceIds.contains(where: visibleIds.contains)
+            bind(slot, to: win, verified: isVisible)
+            if isVisible && !readyAtStart.contains(slot.appId) && lastArrivalAt[slot.appId] == nil {
+                lastArrivalAt[slot.appId] = Date()
+            }
             return
         }
-        SpaceBootLogger.log("\(slot.record.appName) is a single-window app; moving its open window wid=\(win.windowId) to \(slot.label)")
-        bind(slot, to: win, verified: win.spaceIds.contains(where: visibleIds.contains))
+        if !hasMainWindow(for: slot.appId, expectedFrame: slot.record.frame, in: appWindows) {
+            SpaceBootLogger.log("\(slot.record.appName) has no main window yet; waiting for it to open for \(slot.label)")
+            readyAtStart.remove(slot.appId)
+            stateLock.lock()
+            if launchStartedAt[slot.appId] == nil {
+                launchStartedAt[slot.appId] = Date()
+            }
+            stateLock.unlock()
+            slot.requestInFlightUntil = nil
+            return
+        }
+        SpaceBootLogger.log("\(slot.record.appName) is a single-window app whose window is already used; skipping \(slot.label)")
+        slot.gaveUp = true
+    }
+
+    /// True when `appId` already has a claimed slot window or an unrejected live main window in `windows`.
+    /// Splash, login, and loading windows do not count, so an app still starting up or waiting for login is
+    /// never mistaken for a single-window app whose main window is already open.
+    private func hasMainWindow(for appId: String, expectedFrame: WindowRect, in windows: [LiveWindowInfo]) -> Bool {
+        if slots.contains(where: { $0.appId == appId && $0.windowId != nil }) {
+            return true
+        }
+        return windows.contains { win in
+            win.appId == appId && !rejectedIds.contains(win.windowId) &&
+                controller.isLikelyMainWindow(win, expectedFrame: expectedFrame)
+        }
     }
 
     // MARK: - Binding Windows to Slots
@@ -786,6 +851,13 @@ final class BootSession {
         for (slot, stray) in reuse {
             SpaceBootLogger.log("Reusing open wid=\(stray.windowId) (\(stray.appName)) from sp=\(stray.spaceIds) for \(slot.label)")
             bind(slot, to: stray, verified: stray.spaceIds.contains(where: visibleIds.contains))
+        }
+
+        readyAtStart = Set(slots.map(\.appId)).filter { appId in
+            guard runningAtStart.contains(appId) else { return false }
+            let appSlots = slots.filter { $0.appId == appId }
+            if appSlots.contains(where: { $0.windowId != nil }) { return true }
+            return appSlots.contains { hasMainWindow(for: appId, expectedFrame: $0.record.frame, in: windows) }
         }
 
         SpaceBootLogger.log("Matched \(slots.filter { $0.windowId != nil }.count)/\(slots.count) already-open window(s)")
@@ -874,15 +946,11 @@ final class BootSession {
     /// slots they can actually be moved to.
     private func bindNewWindows(_ windows: [LiveWindowInfo], displays: [LiveDisplayInfo], visibleIds: Set<Int>) {
         for win in windows where !baselineIds.contains(win.windowId) && !claimedIds.contains(win.windowId) && !rejectedIds.contains(win.windowId) {
-            // A slot waiting for a replacement only takes a window that shows up while the app has no other main
-            // window — a handover — never a window the user opened next to the ones already placed.
-            let appHasOtherWindow = windows.contains {
-                $0.appId == win.appId && $0.windowId != win.windowId &&
-                    (claimedIds.contains($0.windowId) || preexistingIds.contains($0.windowId))
-            }
+            // A slot waiting for a replacement or late-starting main window only takes a window that shows up while
+            // the app has no other main window — a handover — never a window the user opened next to existing ones.
             let open = slots.filter { slot in
                 slot.isOpen && slot.appId == win.appId &&
-                    (slot.allowWindowRequests || !appHasOtherWindow) &&
+                    (slot.allowWindowRequests || !appHasOtherMainWindow(win.appId, excluding: win.windowId, expectedFrame: slot.record.frame, in: windows)) &&
                     canReach(slot, from: win, displays: displays)
             }.sorted(by: scheduledBefore)
             guard let probe = open.first else { continue }
@@ -897,6 +965,24 @@ final class BootSession {
             }
             promptSince[win.appId] = nil
             SpaceBootLogger.log("Ready: wid=\(win.windowId) (\(win.appName)) appeared on sp=\(win.spaceIds) -> \(slot.label)")
+        }
+    }
+
+    /// True when `appId` already has another main window open besides `windowId` (already claimed by a slot, or a
+    /// preexisting main window — never a preexisting splash/login/rejected window).
+    private func appHasOtherMainWindow(
+        _ appId: String,
+        excluding windowId: Int,
+        expectedFrame: WindowRect,
+        in windows: [LiveWindowInfo]
+    ) -> Bool {
+        windows.contains { other in
+            guard other.appId == appId, other.windowId != windowId else { return false }
+            if claimedIds.contains(other.windowId) { return true }
+            guard preexistingIds.contains(other.windowId), !rejectedIds.contains(other.windowId) else {
+                return false
+            }
+            return controller.isLikelyMainWindow(other, expectedFrame: expectedFrame)
         }
     }
 
@@ -1048,6 +1134,10 @@ final class BootSession {
                 SpaceBootLogger.log("Place: wid=\(win.windowId) (\(win.appName)) is not a main window after inspection; skipping it")
                 rejectedIds.insert(win.windowId)
                 unbind(slot)
+                if readyAtStart.contains(slot.appId) &&
+                   !hasMainWindow(for: slot.appId, expectedFrame: slot.record.frame, in: inspector.listAllUserWindows()) {
+                    readyAtStart.remove(slot.appId)
+                }
                 return false
             }
         } else {
@@ -1060,7 +1150,7 @@ final class BootSession {
             SpaceBootLogger.log("Place: Accessibility still cannot read wid=\(win.windowId) (\(win.appName)); trusting its size")
         }
         slot.verified = true
-        if !preexistingIds.contains(win.windowId), lastArrivalAt[slot.appId] == nil {
+        if !readyAtStart.contains(slot.appId), lastArrivalAt[slot.appId] == nil {
             lastArrivalAt[slot.appId] = Date()
         }
         return true
@@ -1272,7 +1362,7 @@ final class BootSession {
         return false
     }
 
-    private func expireSlots(now: Date) {
+    private func expireSlots(now: Date, windows: [LiveWindowInfo]) {
         stateLock.lock()
         let failed = failedLaunches
         stateLock.unlock()
@@ -1286,9 +1376,8 @@ final class BootSession {
             } else if slot.allowWindowRequests,
                       slot.windowRequests >= SpaceBootConfig.maxWindowRequestsPerSlot,
                       let until = slot.requestInFlightUntil, now >= until {
-                let appShowsMainWindow = inspector.listAllUserWindows().contains {
-                    $0.appId == slot.appId && controller.isLikelyMainWindow($0, expectedFrame: slot.record.frame)
-                }
+                let appWindows = windows.filter { $0.appId == slot.appId }
+                let appShowsMainWindow = hasMainWindow(for: slot.appId, expectedFrame: slot.record.frame, in: appWindows)
                 if appShowsMainWindow {
                     // The app opens windows fine but not for us (e.g. it opened a tab instead): give up, so a window
                     // the user opens later is never taken over.
@@ -1299,6 +1388,7 @@ final class BootSession {
                     // asking, but keep waiting for its window.
                     SpaceBootLogger.log("No window yet for \(slot.label) after \(slot.windowRequests) request(s); waiting for the app to open one")
                     slot.allowWindowRequests = false
+                    slot.requestInFlightUntil = nil
                 }
             }
         }
@@ -1327,20 +1417,26 @@ final class BootSession {
 
     // MARK: - Login / Splash Prompts
 
-    /// Apps are cold-launched in the background, which can leave a login prompt hidden behind other windows
-    /// (e.g. a login confirmation). Once a waiting app shows only non-main windows for a moment, raise its
-    /// prompt so the user can act on it.
+    /// Apps launched in the background — or already sitting on a login/startup prompt at boot — can have their
+    /// prompt covered by other windows placed during boot. Once a waiting app shows only non-main windows for a
+    /// moment, raise its prompt so the user can act on it.
     @discardableResult
     private func nudgeBlockedApps(windows: [LiveWindowInfo], visibleIds: Set<Int>, force: Bool) -> Bool {
         let now = Date()
         stateLock.lock()
-        let launched = Set(coldLaunchedAt.keys)
+        let launched = Set(launchStartedAt.keys)
         stateLock.unlock()
 
         for appId in orderedUnique(slots.filter(\.isOpen).map(\.appId)) where launched.contains(appId) {
             guard (promptNudges[appId] ?? 0) < (force ? 2 : 1) else { continue }
-            guard let prompt = windows.first(where: {
-                $0.appId == appId && !baselineIds.contains($0.windowId) && !claimedIds.contains($0.windowId) &&
+            guard let openSlot = slots.first(where: { $0.isOpen && $0.appId == appId }) else { continue }
+            let appWindows = windows.filter { $0.appId == appId }
+            guard !hasMainWindow(for: appId, expectedFrame: openSlot.record.frame, in: appWindows) else {
+                promptSince[appId] = nil
+                continue
+            }
+            guard let prompt = appWindows.first(where: {
+                !claimedIds.contains($0.windowId) &&
                     $0.spaceIds.contains(where: visibleIds.contains)
             }) else {
                 promptSince[appId] = nil

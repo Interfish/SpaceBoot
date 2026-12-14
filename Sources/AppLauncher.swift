@@ -3,9 +3,11 @@ import ApplicationServices
 import Foundation
 
 enum LaunchAttemptOutcome {
-    /// A launch or new-window trigger was dispatched; caller should wait for a new window to appear.
+    /// A launch or explicit "New Window" action was dispatched; caller should wait for a new window to appear.
     case triggered
-    /// The app is already running with window(s) and exposes no "New Window" action (single-window app).
+    /// The running app had no "New Window" menu item and no main window, so a LaunchServices reopen was sent.
+    case reopened
+    /// The app is already running with a main window and exposes no "New Window" action (single-window app).
     case singleWindowAlreadyOpen
     /// Target could not be resolved or executed.
     case failed(String)
@@ -57,13 +59,13 @@ final class AppLauncher {
     }
 
     /// Launches a missing window for `appId` using `spec`.
-    func launchWindow(appId: String, spec: LaunchConfig, appAlreadyHasWindow: Bool) -> LaunchAttemptOutcome {
+    func launchWindow(appId: String, spec: LaunchConfig, appAlreadyHasMainWindow: Bool) -> LaunchAttemptOutcome {
         switch spec.kind {
         case "command":
             return launchInLoginShell(command: spec.target)
 
         case "app":
-            return launchAppWindow(appId: appId, appPath: spec.target, optionalURL: spec.url, appAlreadyHasWindow: appAlreadyHasWindow)
+            return launchAppWindow(appId: appId, appPath: spec.target, optionalURL: spec.url, appAlreadyHasMainWindow: appAlreadyHasMainWindow)
 
         default:
             return .failed("Unsupported launch kind '\(spec.kind)' (supported: app, command); re-record the profile")
@@ -76,7 +78,7 @@ final class AppLauncher {
         appId: String,
         appPath: String,
         optionalURL: String?,
-        appAlreadyHasWindow: Bool
+        appAlreadyHasMainWindow: Bool
     ) -> LaunchAttemptOutcome {
         guard let appURL = resolveApplicationURL(appId: appId, preferredPath: appPath) else {
             return .failed("Application not found for \(appId) (\(appPath))")
@@ -113,14 +115,18 @@ final class AppLauncher {
                 return .triggered
             }
 
-            // If the app is running with 0 open windows (e.g., all windows closed with Cmd+W),
-            // opening via LaunchServices reopens its default main window, just like clicking its Dock icon.
-            if !appAlreadyHasWindow {
-                SpaceBootLogger.log("AppLauncher: no New Window menu item found for \(appURL.lastPathComponent) (0 open windows); reopening via LaunchServices")
-                return coldLaunchViaLaunchServices(appURL: appURL, optionalURL: nil)
+            // If the app is running with no main window open (e.g., all windows closed with Cmd+W, or only a
+            // startup/login prompt showing), opening via LaunchServices reopens its default main window, just
+            // like clicking its Dock icon.
+            if !appAlreadyHasMainWindow {
+                SpaceBootLogger.log("AppLauncher: no New Window menu item found for \(appURL.lastPathComponent) (no main window open); reopening via LaunchServices")
+                if case .failed(let reason) = coldLaunchViaLaunchServices(appURL: appURL, optionalURL: nil) {
+                    return .failed(reason)
+                }
+                return .reopened
             }
 
-            SpaceBootLogger.log("AppLauncher: \(appURL.lastPathComponent) already has open window(s) and exposes no New Window menu item; treating as single-window app")
+            SpaceBootLogger.log("AppLauncher: \(appURL.lastPathComponent) already has a main window and exposes no New Window menu item; treating as single-window app")
             return .singleWindowAlreadyOpen
         }
 
