@@ -41,6 +41,11 @@ final class AppLauncher {
         "window", "窗口", "視窗", "ウインドウ", "fenster", "fenêtre", "ventana", "창"
     ]
 
+    private static let maxCapturedCommandOutputBytes = 4096
+    private static let maxLoggedCommandOutputChars = 280
+    private static let maxLoggedCommandOutputLines = 3
+    private static let commandOutputDrainTimeoutSeconds: TimeInterval = 0.15
+
     /// True if `spec` starts a regular app bundle (as opposed to a shell command).
     static func isAppBundleLaunch(_ spec: LaunchConfig) -> Bool {
         spec.kind == "app"
@@ -59,10 +64,17 @@ final class AppLauncher {
     }
 
     /// Launches a missing window for `appId` using `spec`.
-    func launchWindow(appId: String, spec: LaunchConfig, appAlreadyHasMainWindow: Bool) -> LaunchAttemptOutcome {
+    /// When `spec.kind == "command"` and the shell command later exits non-zero, `onCommandFailure` is invoked
+    /// with the exit status (or terminating signal) and a brief output summary.
+    func launchWindow(
+        appId: String,
+        spec: LaunchConfig,
+        appAlreadyHasMainWindow: Bool,
+        onCommandFailure: ((Int32, String) -> Void)? = nil
+    ) -> LaunchAttemptOutcome {
         switch spec.kind {
         case "command":
-            return launchInLoginShell(command: spec.target)
+            return launchInLoginShell(command: spec.target, onFailure: onCommandFailure)
 
         case "app":
             return launchAppWindow(appId: appId, appPath: spec.target, optionalURL: spec.url, appAlreadyHasMainWindow: appAlreadyHasMainWindow)
@@ -289,7 +301,10 @@ final class AppLauncher {
 
     // MARK: - User Login Shell Command Launcher
 
-    private func launchInLoginShell(command: String) -> LaunchAttemptOutcome {
+    private func launchInLoginShell(
+        command: String,
+        onFailure: ((Int32, String) -> Void)?
+    ) -> LaunchAttemptOutcome {
         let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return .failed("Empty command") }
 
@@ -297,19 +312,84 @@ final class AppLauncher {
             .flatMap { FileManager.default.isExecutableFile(atPath: $0) ? $0 : nil }
             ?? "/bin/zsh"
 
+        let outputPipe = Pipe()
         let process = Process()
         process.executableURL = URL(fileURLWithPath: loginShell)
-        // Run as login + interactive-friendly shell so ~/.zprofile / ~/.zshrc PATH & user wrappers are loaded.
+        // Run as login shell so ~/.zprofile / PATH & user wrappers are loaded.
         process.arguments = ["-l", "-c", trimmed]
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = outputPipe
+        process.standardError = outputPipe
+
+        let outputLock = NSCondition()
+        var outputBuffer = Data()
+        var reachedEOF = false
+
+        // Drain continuously until real EOF (never close early) so long-running or detached child processes
+        // neither deadlock on a full pipe buffer nor receive SIGPIPE after the launcher shell exits.
+        let readHandle = outputPipe.fileHandleForReading
+        readHandle.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            outputLock.lock()
+            if chunk.isEmpty {
+                reachedEOF = true
+                outputLock.broadcast()
+                outputLock.unlock()
+                handle.readabilityHandler = nil
+                try? handle.close()
+                return
+            }
+            outputBuffer.append(chunk)
+            if outputBuffer.count > Self.maxCapturedCommandOutputBytes {
+                outputBuffer.removeFirst(outputBuffer.count - Self.maxCapturedCommandOutputBytes)
+            }
+            outputLock.unlock()
+        }
+
+        process.terminationHandler = { proc in
+            let status = proc.terminationStatus
+            let reason = proc.terminationReason
+            guard reason != .exit || status != 0 else { return }
+
+            // Wait briefly for remaining output up to EOF without blocking if a detached child kept the FD open.
+            let drainDeadline = Date().addingTimeInterval(Self.commandOutputDrainTimeoutSeconds)
+            outputLock.lock()
+            while !reachedEOF && outputLock.wait(until: drainDeadline) {}
+            let captured = outputBuffer
+            outputLock.unlock()
+
+            let snippet = Self.summarizeCommandOutput(captured)
+            let exitDesc = reason == .uncaughtSignal ? "signal \(status)" : "status \(status)"
+            let detail = snippet.isEmpty ? "" : " — \(snippet)"
+            SpaceBootLogger.log("AppLauncher: shell command failed (\(exitDesc))\(detail)")
+            onFailure?(status, snippet)
+        }
 
         do {
             try process.run()
+            // Release the parent's copy of the write end so EOF arrives promptly once child processes exit.
+            try? outputPipe.fileHandleForWriting.close()
             SpaceBootLogger.log("AppLauncher: executed login shell command via \(loginShell)")
             return .triggered
         } catch {
+            readHandle.readabilityHandler = nil
+            try? readHandle.close()
+            try? outputPipe.fileHandleForWriting.close()
             return .failed("Failed to run shell command: \(error.localizedDescription)")
         }
+    }
+
+    static func summarizeCommandOutput(_ data: Data) -> String {
+        guard !data.isEmpty else { return "" }
+        let raw = String(decoding: data, as: UTF8.self)
+        let lines = raw
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !lines.isEmpty else { return "" }
+
+        let joined = lines.suffix(maxLoggedCommandOutputLines).joined(separator: " | ")
+        guard joined.count > maxLoggedCommandOutputChars else { return joined }
+        return "…" + String(joined.suffix(maxLoggedCommandOutputChars - 1))
     }
 }

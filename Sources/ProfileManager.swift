@@ -77,6 +77,30 @@ final class ProfileManager {
 
     // MARK: - Record (Zero-Switch Snapshot of All Displays & Spaces)
 
+    struct CapturedWindow {
+        let window: LiveWindowInfo
+        let defaultLaunch: LaunchConfig?
+    }
+
+    struct CapturedSpace {
+        let displayUUID: String
+        let displayName: String
+        let compactedSpaceIndex: Int
+        let liveSpaceIndex: Int
+        let effectiveKind: SpaceKind
+        let splitRatio: Double?
+        let windows: [CapturedWindow]
+    }
+
+    private struct PriorWindowEntry {
+        let id: Int
+        let displayUUID: String
+        let displayName: String
+        let spaceIndex: Int
+        let spaceKind: SpaceKind
+        let record: WindowRecord
+    }
+
     /// Records every display's non-empty Spaces (Desktop, Fullscreen, and Split View) in Mission Control order.
     /// Empty Desktop Spaces are skipped, so `liveSlots` maps each recorded Space to its live Space index.
     /// The profile's `hotkeyOrder` keeps its previous order on re-record, else starts from `liveHotkeyOrder`.
@@ -92,14 +116,12 @@ final class ProfileManager {
         let allWindows = inspector.listAllUserWindows()
         let windowsById = Dictionary(allWindows.map { ($0.windowId, $0) }, uniquingKeysWith: { first, _ in first })
 
-        var displayLayouts: [DisplayLayout] = []
+        var capturedSpaces: [CapturedSpace] = []
+        var displaySpaceRanges: [(display: LiveDisplayInfo, start: Int, count: Int, activeSpaceIndex: Int)] = []
         var liveSlots: [SpaceSlotKey: SpaceSlotKey] = [:]
-        for display in liveDisplays {
-            let priorDisplay = existingProfile?.displays.first(where: {
-                $0.displayUUID == display.uuid || $0.displayName == display.name
-            })
 
-            var spaceLayouts: [SpaceLayout] = []
+        for display in liveDisplays {
+            let startIdx = capturedSpaces.count
             var remappedActiveSpaceIndex = 0
             let liveActiveIndex = display.currentSpaceIndex ?? 0
 
@@ -131,22 +153,14 @@ final class ProfileManager {
                     recordedSplitRatio = effectiveKind == .split ? liveSpace.splitRatio : nil
                 }
 
-                let compactedIdx = spaceLayouts.count
+                let compactedIdx = capturedSpaces.count - startIdx
                 if sIdx == liveActiveIndex {
                     remappedActiveSpaceIndex = compactedIdx
                 }
                 liveSlots[SpaceSlotKey(displayUUID: display.uuid, spaceIndex: compactedIdx)] =
                     SpaceSlotKey(displayUUID: display.uuid, spaceIndex: sIdx)
 
-                let recordedAppIds = Set(rawWins.map(\.appId))
-                let priorSpace = priorDisplay?.spaces.first(where: { $0.spaceIndex == compactedIdx && $0.effectiveKind == effectiveKind })
-                    ?? priorDisplay?.spaces.first(where: { $0.spaceIndex == sIdx && $0.effectiveKind == effectiveKind })
-                    ?? priorDisplay?.spaces.first(where: {
-                        $0.effectiveKind == effectiveKind && !Set($0.windows.map(\.appId)).isDisjoint(with: recordedAppIds)
-                    })
-                var usedPriorIndices: Set<Int> = []
-
-                let records: [WindowRecord] = rawWins.enumerated().map { zIdx, win in
+                let capturedWindows: [CapturedWindow] = rawWins.map { win in
                     let axTitle = controller.inspectAXWindow(windowId: win.windowId, pid: win.pid)?.title ?? ""
                     let effectiveTitle = axTitle.isEmpty ? win.title : axTitle
                     let enrichedWin = LiveWindowInfo(
@@ -154,34 +168,60 @@ final class ProfileManager {
                         title: effectiveTitle, frame: win.frame, spaceIds: win.spaceIds, zIndex: win.zIndex,
                         isOnscreen: win.isOnscreen
                     )
-                    let priorWin = findPriorWindow(
-                        for: enrichedWin,
-                        in: priorSpace?.windows ?? [],
-                        usedIndices: &usedPriorIndices
-                    )
-                    return WindowRecord(
-                        appId: win.appId,
-                        appName: win.appName,
-                        titleHint: priorWin?.titleHint ?? inferTitleHint(title: effectiveTitle),
-                        frame: win.frame,
-                        zIndex: zIdx,
-                        launch: priorWin?.launch ?? defaultLaunchConfig(for: win)
-                    )
+                    return CapturedWindow(window: enrichedWin, defaultLaunch: defaultLaunchConfig(for: win))
                 }
 
-                spaceLayouts.append(SpaceLayout(
-                    spaceIndex: compactedIdx,
-                    kind: effectiveKind,
+                capturedSpaces.append(CapturedSpace(
+                    displayUUID: display.uuid,
+                    displayName: display.name,
+                    compactedSpaceIndex: compactedIdx,
+                    liveSpaceIndex: sIdx,
+                    effectiveKind: effectiveKind,
                     splitRatio: recordedSplitRatio,
+                    windows: capturedWindows
+                ))
+            }
+
+            displaySpaceRanges.append((
+                display: display,
+                start: startIdx,
+                count: capturedSpaces.count - startIdx,
+                activeSpaceIndex: remappedActiveSpaceIndex
+            ))
+        }
+
+        let matchedPriors = Self.resolvePriorWindows(for: capturedSpaces, from: existingProfile)
+
+        var displayLayouts: [DisplayLayout] = []
+        for entry in displaySpaceRanges {
+            var spaceLayouts: [SpaceLayout] = []
+            for spaceOffset in 0..<entry.count {
+                let si = entry.start + spaceOffset
+                let captured = capturedSpaces[si]
+                let records: [WindowRecord] = captured.windows.enumerated().map { zIdx, item in
+                    let priorWin = matchedPriors[si][zIdx]
+                    return WindowRecord(
+                        appId: item.window.appId,
+                        appName: item.window.appName,
+                        titleHint: priorWin?.titleHint ?? inferTitleHint(title: item.window.title),
+                        frame: item.window.frame,
+                        zIndex: zIdx,
+                        launch: priorWin?.launch ?? item.defaultLaunch
+                    )
+                }
+                spaceLayouts.append(SpaceLayout(
+                    spaceIndex: captured.compactedSpaceIndex,
+                    kind: captured.effectiveKind,
+                    splitRatio: captured.splitRatio,
                     windows: records
                 ))
             }
 
             displayLayouts.append(DisplayLayout(
-                displayUUID: display.uuid,
-                displayName: display.name,
+                displayUUID: entry.display.uuid,
+                displayName: entry.display.name,
                 spaceCount: spaceLayouts.count,
-                activeSpaceIndex: remappedActiveSpaceIndex,
+                activeSpaceIndex: entry.activeSpaceIndex,
                 spaces: spaceLayouts
             ))
         }
@@ -383,27 +423,189 @@ final class ProfileManager {
         return cleaned.isEmpty ? "default" : cleaned
     }
 
-    private func findPriorWindow(
-        for win: LiveWindowInfo,
-        in priorList: [WindowRecord],
-        usedIndices: inout Set<Int>
-    ) -> WindowRecord? {
-        if let idx = priorList.indices.first(where: { i in
-            guard !usedIndices.contains(i), priorList[i].appId == win.appId else { return false }
-            if let hint = priorList[i].titleHint, !hint.isEmpty {
-                return win.title.localizedCaseInsensitiveContains(hint)
+    /// Matches newly recorded windows against `existingProfile` in two passes:
+    /// 1. Local match within the corresponding display & Space (preferring titleHint, then closest frame).
+    /// 2. Cross-Space / cross-display fallback for still-unmatched windows so user-customized `launch` recipes
+    ///    (e.g. `kind: "command"` or custom `url`) survive moving a window to another Space or display.
+    static func resolvePriorWindows(
+        for capturedSpaces: [CapturedSpace],
+        from existingProfile: SpaceBootProfile?
+    ) -> [[WindowRecord?]] {
+        var matched: [[WindowRecord?]] = capturedSpaces.map { Array(repeating: nil, count: $0.windows.count) }
+        guard let existingProfile else { return matched }
+
+        var allPriors: [PriorWindowEntry] = []
+        for display in existingProfile.displays {
+            for space in display.spaces {
+                for record in space.windows {
+                    allPriors.append(PriorWindowEntry(
+                        id: allPriors.count,
+                        displayUUID: display.displayUUID,
+                        displayName: display.displayName,
+                        spaceIndex: space.spaceIndex,
+                        spaceKind: space.effectiveKind,
+                        record: record
+                    ))
+                }
             }
-            return false
-        }) {
-            usedIndices.insert(idx)
-            return priorList[idx]
+        }
+        guard !allPriors.isEmpty else { return matched }
+
+        var usedPriorIds: Set<Int> = []
+
+        // Pass 1: Match windows locally within their corresponding display & Space.
+        for (si, space) in capturedSpaces.enumerated() {
+            guard let priorDisplay = existingProfile.displays.first(where: { $0.displayUUID == space.displayUUID })
+                ?? existingProfile.displays.first(where: { $0.displayName == space.displayName }) else {
+                continue
+            }
+
+            let recordedAppIds = Set(space.windows.map(\.window.appId))
+            let priorSpace = priorDisplay.spaces.first(where: { $0.spaceIndex == space.compactedSpaceIndex && $0.effectiveKind == space.effectiveKind })
+                ?? priorDisplay.spaces.first(where: { $0.spaceIndex == space.liveSpaceIndex && $0.effectiveKind == space.effectiveKind })
+                ?? priorDisplay.spaces.first(where: {
+                    $0.effectiveKind == space.effectiveKind && !Set($0.windows.map(\.appId)).isDisjoint(with: recordedAppIds)
+                })
+            guard let priorSpace else { continue }
+
+            let localPriors = allPriors.filter {
+                !usedPriorIds.contains($0.id) &&
+                    $0.displayUUID == priorDisplay.displayUUID &&
+                    $0.spaceIndex == priorSpace.spaceIndex &&
+                    $0.spaceKind == priorSpace.effectiveKind
+            }
+            guard !localPriors.isEmpty else { continue }
+
+            assignPriorMatches(
+                candidates: space.windows.indices.map { (si, $0) },
+                capturedSpaces: capturedSpaces,
+                priors: localPriors,
+                requireTitleMatch: true,
+                requireCustomLaunch: false,
+                matched: &matched,
+                usedPriorIds: &usedPriorIds
+            )
+            assignPriorMatches(
+                candidates: space.windows.indices.filter { matched[si][$0] == nil }.map { (si, $0) },
+                capturedSpaces: capturedSpaces,
+                priors: localPriors,
+                requireTitleMatch: false,
+                requireCustomLaunch: false,
+                matched: &matched,
+                usedPriorIds: &usedPriorIds
+            )
         }
 
-        if let idx = priorList.indices.first(where: { !usedIndices.contains($0) && priorList[$0].appId == win.appId }) {
-            usedIndices.insert(idx)
-            return priorList[idx]
+        // Pass 2: Rescue unmatched windows across Spaces/displays (title match first, then custom launch recipes).
+        let unmatched = capturedSpaces.indices.flatMap { si in
+            capturedSpaces[si].windows.indices.filter { matched[si][$0] == nil }.map { (si, $0) }
         }
-        return nil
+        guard !unmatched.isEmpty else { return matched }
+
+        assignPriorMatches(
+            candidates: unmatched,
+            capturedSpaces: capturedSpaces,
+            priors: allPriors,
+            requireTitleMatch: true,
+            requireCustomLaunch: false,
+            matched: &matched,
+            usedPriorIds: &usedPriorIds
+        )
+
+        let stillUnmatched = unmatched.filter { matched[$0.0][$0.1] == nil }
+        assignPriorMatches(
+            candidates: stillUnmatched,
+            capturedSpaces: capturedSpaces,
+            priors: allPriors,
+            requireTitleMatch: false,
+            requireCustomLaunch: true,
+            matched: &matched,
+            usedPriorIds: &usedPriorIds
+        )
+
+        return matched
+    }
+
+    static func isCustomLaunch(_ priorLaunch: LaunchConfig?, defaultLaunch: LaunchConfig?) -> Bool {
+        guard let prior = priorLaunch else { return false }
+        if prior.kind != "app" { return true }
+        if let url = prior.url, !url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return true
+        }
+        guard let fallback = defaultLaunch else { return true }
+        return prior != fallback
+    }
+
+    private static func assignPriorMatches(
+        candidates: [(spaceIdx: Int, winIdx: Int)],
+        capturedSpaces: [CapturedSpace],
+        priors: [PriorWindowEntry],
+        requireTitleMatch: Bool,
+        requireCustomLaunch: Bool,
+        matched: inout [[WindowRecord?]],
+        usedPriorIds: inout Set<Int>
+    ) {
+        guard !candidates.isEmpty else { return }
+
+        struct ScoredPair {
+            let spaceIdx: Int
+            let winIdx: Int
+            let prior: PriorWindowEntry
+            let prefersCustomLaunch: Bool
+            let sameDisplay: Bool
+            let distance: Int
+        }
+
+        var pairs: [ScoredPair] = []
+        for (si, wi) in candidates {
+            let space = capturedSpaces[si]
+            let item = space.windows[wi]
+            for prior in priors where !usedPriorIds.contains(prior.id) && prior.record.appId == item.window.appId {
+                if requireTitleMatch && !titleMatchesHint(item.window.title, hint: prior.record.titleHint) {
+                    continue
+                }
+                let custom = isCustomLaunch(prior.record.launch, defaultLaunch: item.defaultLaunch)
+                if requireCustomLaunch && !custom {
+                    continue
+                }
+                let sameDisplay = prior.displayUUID == space.displayUUID || prior.displayName == space.displayName
+                pairs.append(ScoredPair(
+                    spaceIdx: si,
+                    winIdx: wi,
+                    prior: prior,
+                    prefersCustomLaunch: custom,
+                    sameDisplay: sameDisplay,
+                    distance: frameDistance(item.window.frame, prior.record.frame)
+                ))
+            }
+        }
+
+        pairs.sort { lhs, rhs in
+            if lhs.distance != rhs.distance { return lhs.distance < rhs.distance }
+            if lhs.prefersCustomLaunch != rhs.prefersCustomLaunch { return lhs.prefersCustomLaunch }
+            if lhs.sameDisplay != rhs.sameDisplay { return lhs.sameDisplay }
+            if lhs.spaceIdx != rhs.spaceIdx { return lhs.spaceIdx < rhs.spaceIdx }
+            if lhs.winIdx != rhs.winIdx { return lhs.winIdx < rhs.winIdx }
+            return lhs.prior.id < rhs.prior.id
+        }
+
+        for pair in pairs {
+            guard matched[pair.spaceIdx][pair.winIdx] == nil,
+                  !usedPriorIds.contains(pair.prior.id) else { continue }
+            matched[pair.spaceIdx][pair.winIdx] = pair.prior.record
+            usedPriorIds.insert(pair.prior.id)
+        }
+    }
+
+    private static func titleMatchesHint(_ title: String, hint: String?) -> Bool {
+        guard let hint, !hint.isEmpty, !title.isEmpty else { return false }
+        return title.localizedCaseInsensitiveContains(hint)
+    }
+
+    private static func frameDistance(_ a: WindowRect, _ b: WindowRect) -> Int {
+        let sizeDelta = abs(a.width - b.width) + abs(a.height - b.height)
+        let positionDelta = abs(a.x - b.x) + abs(a.y - b.y)
+        return sizeDelta * 2 + positionDelta / 2
     }
 
     private func inferTitleHint(title: String) -> String? {

@@ -157,12 +157,14 @@ final class BootSession {
     private var pendingAtForegroundEnd: [BootSlot] = []
     private var isBackground = false
 
-    // Shared with the cold-launch thread.
+    // Shared with the cold-launch thread and shell-command termination handlers.
     private let stateLock = NSLock()
     /// Timestamp when SpaceBoot cold-launched or woke up an app that had no main window yet.
     private var launchStartedAt: [String: Date] = [:]
     private var queuedColdLaunches: Set<String> = []
     private var failedLaunches: Set<String> = []
+    /// Slots whose `"command"` exited non-zero, keyed by slot identity.
+    private var failedCommandSlots: [ObjectIdentifier: (status: Int32, detail: String)] = [:]
     private var cancelled = false
 
     init(
@@ -681,7 +683,20 @@ final class BootSession {
             stateLock.unlock()
         }
 
-        switch launcher.launchWindow(appId: slot.appId, spec: spec, appAlreadyHasMainWindow: appHasMain) {
+        let slotKey = ObjectIdentifier(slot)
+        let onCommandFailure: ((Int32, String) -> Void)? = AppLauncher.isAppBundleLaunch(spec) ? nil : { [weak self] status, detail in
+            guard let self else { return }
+            self.stateLock.lock()
+            self.failedCommandSlots[slotKey] = (status, detail)
+            self.stateLock.unlock()
+        }
+
+        switch launcher.launchWindow(
+            appId: slot.appId,
+            spec: spec,
+            appAlreadyHasMainWindow: appHasMain,
+            onCommandFailure: onCommandFailure
+        ) {
         case .triggered:
             let tag = !wasRunning ? " (launch)" : (isWakeUp ? " (wake)" : "")
             SpaceBootLogger.log("Requested window #\(max(slot.windowRequests, 1)) for \(slot.label)\(tag)")
@@ -1365,6 +1380,7 @@ final class BootSession {
     private func expireSlots(now: Date, windows: [LiveWindowInfo]) {
         stateLock.lock()
         let failed = failedLaunches
+        let failedCommands = failedCommandSlots
         stateLock.unlock()
 
         for slot in slots where slot.isOpen {
@@ -1373,6 +1389,17 @@ final class BootSession {
                 slot.gaveUp = true
             } else if failed.contains(slot.appId) {
                 slot.gaveUp = true
+            } else if let failure = failedCommands[ObjectIdentifier(slot)] {
+                let hasUnclaimedArrival = windows.contains { win in
+                    win.appId == slot.appId && !baselineIds.contains(win.windowId) &&
+                        !claimedIds.contains(win.windowId) && !rejectedIds.contains(win.windowId)
+                }
+                if !hasUnclaimedArrival {
+                    let detail = failure.detail.isEmpty ? "" : " (\(failure.detail))"
+                    SpaceBootLogger.log("Command for \(slot.label) exited with status \(failure.status)\(detail); giving up on it")
+                    slot.gaveUp = true
+                    slot.requestInFlightUntil = nil
+                }
             } else if slot.allowWindowRequests,
                       slot.windowRequests >= SpaceBootConfig.maxWindowRequestsPerSlot,
                       let until = slot.requestInFlightUntil, now >= until {
