@@ -79,9 +79,9 @@ make run
 2. **Allow Notifications**
    The first time SpaceBoot posts a notification (such as when recording or booting a profile), macOS asks whether SpaceBoot may send notifications. Allow notifications to see status banners when an action finishes.
 3. **Recommended macOS Spaces Settings**
-   Open **Optimize macOS Spaces Settings…** from the SpaceBoot menu to disable two Dock defaults that otherwise interfere with predictable Space ordering:
-   - *Automatically rearrange Spaces based on most recent use* (`com.apple.dock mru-spaces = false`)
-   - *When switching to an application, switch to a Space with open windows* (`com.apple.dock workspaces-auto-swoosh = false`)
+   Open **Optimize macOS Spaces Settings…** from the SpaceBoot menu to configure two Dock defaults:
+   - *Automatically rearrange Spaces based on most recent use* (`com.apple.dock mru-spaces = false`) — **recommended** so Desktop 1/2/3 stay in a fixed order.
+   - *When switching to an application, switch to a Space with open windows* (`com.apple.dock workspaces-auto-swoosh = false`) — **optional** (primarily useful for single-display multi-Space setups). It is left unchecked by default so clicking app icons continues to jump to their Space.
 4. **Mission Control Shortcuts**
    SpaceBoot dynamically reads your configured Mission Control shortcuts from `com.apple.symbolichotkeys.plist`. Ensure either **Move left / right a space** (enabled by default in macOS) or **Switch to Desktop 1…N** shortcuts are enabled in **System Settings → Keyboard → Keyboard Shortcuts → Mission Control**.
 

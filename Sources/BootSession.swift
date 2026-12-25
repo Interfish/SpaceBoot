@@ -64,6 +64,7 @@ final class BootSlot {
     var expectedFrame: WindowRect
     var driftStreak = 0
     var relocations = 0
+    var relocationExhausted = false
     var windowRequests = 0
     var requestSwitchFailures = 0
     /// While in the future, a launch / New Window request for this slot is still being answered.
@@ -138,6 +139,7 @@ final class BootSession {
     private let startedAt = Date()
     /// Cold apps that are not launched up front because a window of theirs could not be moved to its Space later.
     private var deferredApps: Set<String> = []
+    private var spacesNeedingRestack: Set<Int> = []
 
     /// Windows open before the boot; they are moved into place but never settle-guarded afterwards.
     private var preexistingIds: Set<Int> = []
@@ -307,6 +309,7 @@ final class BootSession {
                 }
             }
         }
+        restackPendingVisibleSpaces()
         nudgeBlockedApps(
             windows: inspector.listAllUserWindows(),
             visibleIds: Set(inspector.listDisplays().map(\.currentSpaceId)),
@@ -336,7 +339,7 @@ final class BootSession {
             }
         }
 
-        let placed = slots.filter { $0.windowId != nil }.count
+        let placed = countPlacedOnTarget()
         let missed = orderedUnique(pendingAtForegroundEnd.filter { $0.windowId == nil }.map(\.record.appName))
         SpaceBootLogger.log("=== APPLY BACKGROUND DONE profile=\(profileName) placed=\(placed)/\(slots.count) missed=\(missed) cancelled=\(isCancelled) elapsed=\(elapsedText) ===")
         guard !isCancelled else { return }
@@ -363,7 +366,7 @@ final class BootSession {
 
         expireSlots(now: now, windows: windows)
         reapMissingWindows(byId: byId, now: now)
-        if guardPlacedSlots(byId: byId, visible: visible, idle: idle, now: now) { return true }
+        if guardPlacedSlots(byId: byId, visible: visible, idle: idle, mayIntrude: mayIntrude, now: now) { return true }
         bindNewWindows(windows, displays: displays, visibleIds: visibleIds)
         markAlreadyInPlace(byId: byId)
         if idle && nudgeBlockedApps(windows: windows, visibleIds: visibleIds, force: false) { return true }
@@ -1134,8 +1137,11 @@ final class BootSession {
         SpaceBootLogger.log("Placed wid=\(wid) \(slot.label)\(moved ? " (moved from sp=\(win.spaceIds))" : "") onTarget=\(onTarget)")
 
         // Restacking raises (activates) apps: skip it on the Space the user is looking at in the background phase.
-        if onTarget && (!isBackground || !targetWasVisible) {
-            restack(around: slot)
+        if onTarget {
+            spacesNeedingRestack.insert(slot.targetSpaceId)
+            if !isBackground || !targetWasVisible {
+                restackSpaceIfReady(slot.targetSpaceId, displayUUID: slot.displayUUID)
+            }
         }
     }
 
@@ -1274,17 +1280,76 @@ final class BootSession {
                 continue
             }
             slot.placedAt = Date()
+            spacesNeedingRestack.insert(slot.targetSpaceId)
             SpaceBootLogger.log("In place: wid=\(win.windowId) \(slot.label)")
         }
     }
 
-    /// Restores recorded stacking on the slot's Space: bottom-most (largest zIndex) first, top-most last.
-    private func restack(around slot: BootSlot) {
-        let peers = slots.filter { $0.targetSpaceId == slot.targetSpaceId && $0.placedAt != nil && $0.windowId != nil }
-            .sorted { $0.record.zIndex > $1.record.zIndex }
+    /// Restacks a Space once no other Desktop slot on it is waiting to be placed.
+    private func restackSpaceIfReady(_ spaceId: Int, displayUUID: String) {
+        let pendingOnSpace = slots.contains {
+            !$0.isFullScreenMember && $0.targetSpaceId == spaceId && $0.awaitsPlacement
+        }
+        guard !pendingOnSpace else { return }
+        restackSpace(spaceId, displayUUID: displayUUID)
+    }
+
+    /// Restores recorded stacking on `spaceId` only when overlapping windows are out of order,
+    /// aligning the cursor to the target display first so activation stays on that display.
+    private func restackSpace(_ spaceId: Int, displayUUID: String) {
+        spacesNeedingRestack.remove(spaceId)
+        let liveWindows = inspector.listAllUserWindows()
+        let liveById = Dictionary(liveWindows.map { ($0.windowId, $0) }, uniquingKeysWith: { first, _ in first })
+        let liveOrder = Dictionary(liveWindows.enumerated().map { ($0.element.windowId, $0.offset) }, uniquingKeysWith: { first, _ in first })
+
+        let peers = slots.filter { slot in
+            guard slot.targetSpaceId == spaceId,
+                  !slot.isFullScreenMember,
+                  slot.placedAt != nil,
+                  let wid = slot.windowId,
+                  let live = liveById[wid] else {
+                return false
+            }
+            return live.spaceIds.contains(spaceId)
+        }.sorted { $0.record.zIndex > $1.record.zIndex }
+        guard peers.count >= 2 else { return }
+
+        var overlappingPairs: [(front: BootSlot, back: BootSlot)] = []
+        for i in 0..<peers.count {
+            for j in (i + 1)..<peers.count {
+                let a = peers[i]
+                let b = peers[j]
+                if a.record.frame.overlaps(b.record.frame) && a.record.zIndex != b.record.zIndex {
+                    let front = a.record.zIndex < b.record.zIndex ? a : b
+                    let back = a.record.zIndex < b.record.zIndex ? b : a
+                    overlappingPairs.append((front: front, back: back))
+                }
+            }
+        }
+        guard !overlappingPairs.isEmpty else { return }
+
+        let alreadyOrdered = overlappingPairs.allSatisfy { pair in
+            guard let frontIdx = liveOrder[pair.front.windowId!],
+                  let backIdx = liveOrder[pair.back.windowId!] else {
+                return true
+            }
+            return frontIdx < backIdx
+        }
+        guard !alreadyOrdered else { return }
+
+        controller.alignCursor(toDisplay: displayUUID)
         for peer in peers {
             controller.raiseWindow(windowId: peer.windowId!, pid: peer.pid)
             usleep(SpaceBootConfig.raiseWindowDelayMicros)
+        }
+    }
+
+    private func restackPendingVisibleSpaces() {
+        let displays = inspector.listDisplays()
+        for display in displays where spacesNeedingRestack.contains(display.currentSpaceId) {
+            runSequence {
+                restackSpace(display.currentSpaceId, displayUUID: display.uuid)
+            }
         }
     }
 
@@ -1343,7 +1408,7 @@ final class BootSession {
 
     /// Re-snaps launched apps that move themselves after startup (e.g. re-centering their window) and re-places
     /// windows that wandered off their Space.
-    private func guardPlacedSlots(byId: [Int: LiveWindowInfo], visible: [String: Int], idle: Bool, now: Date) -> Bool {
+    private func guardPlacedSlots(byId: [Int: LiveWindowInfo], visible: [String: Int], idle: Bool, mayIntrude: Bool, now: Date) -> Bool {
         for slot in slots where isGuarded(slot, now: now) {
             guard let wid = slot.windowId, let win = byId[wid],
                   visible[slot.displayUUID] == slot.targetSpaceId else { continue }
@@ -1361,10 +1426,31 @@ final class BootSession {
             slot.driftStreak = 0
 
             if !onTarget {
-                guard slot.relocations < SpaceBootConfig.maxRelocationAttempts else { continue }
+                if slot.relocations >= SpaceBootConfig.maxRelocationAttempts {
+                    if !slot.relocationExhausted {
+                        slot.relocationExhausted = true
+                        SpaceBootLogger.log("Settle: wid=\(wid) of \(slot.label) left its Space again (now sp=\(win.spaceIds)); reached max \(SpaceBootConfig.maxRelocationAttempts) relocation attempts, leaving as-is")
+                    }
+                    continue
+                }
+                let visibleIds = Set(visible.values)
+                let needsSwitch = !win.spaceIds.contains(where: visibleIds.contains)
+                if needsSwitch && !mayIntrude { continue }
                 slot.relocations += 1
-                SpaceBootLogger.log("Settle: wid=\(wid) of \(slot.label) left its Space (now sp=\(win.spaceIds)); re-placing")
-                slot.placedAt = nil
+                SpaceBootLogger.log("Settle: wid=\(wid) of \(slot.label) left its Space (now sp=\(win.spaceIds)); relocating directly (attempt \(slot.relocations)/\(SpaceBootConfig.maxRelocationAttempts))")
+                runSequence {
+                    let ok = controller.relocateWindow(
+                        windowId: wid,
+                        pid: win.pid,
+                        frame: slot.expectedFrame,
+                        targetDisplayUUID: slot.displayUUID,
+                        targetSpaceId: slot.targetSpaceId
+                    )
+                    if ok {
+                        acceptClampedFrame(slot)
+                    }
+                    SpaceBootLogger.log("Settle: relocated wid=\(wid) \(slot.label) ok=\(ok)")
+                }
                 return true
             }
             SpaceBootLogger.log("Settle: drift on wid=\(wid) \(slot.label): got \(frame), restoring \(slot.expectedFrame)")
@@ -1483,9 +1569,27 @@ final class BootSession {
 
     // MARK: - Helpers
 
+    private func countPlacedOnTarget() -> Int {
+        let liveById = Dictionary(
+            inspector.listAllUserWindows().map { ($0.windowId, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        return slots.filter { slot in
+            guard let wid = slot.windowId, slot.placedAt != nil else { return false }
+            if slot.isFullScreenMember {
+                if let fsId = slot.fullScreenGroup?.liveFullScreenSpaceId, let win = liveById[wid] {
+                    return win.spaceIds.contains(fsId)
+                }
+                return slot.fullScreenGroup?.completed == true
+            }
+            guard let win = liveById[wid] else { return false }
+            return win.spaceIds.contains(slot.targetSpaceId)
+        }.count
+    }
+
     private func makeSummary() -> Summary {
         Summary(
-            placed: slots.filter { $0.windowId != nil }.count,
+            placed: countPlacedOnTarget(),
             total: slots.count,
             waitingApps: orderedUnique(slots.filter(\.isOpen).map(\.record.appName))
         )

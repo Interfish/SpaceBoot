@@ -436,12 +436,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func handleOptimizeSpaceSettings() {
         NSApp.activate()
+        let mruSpacesEnabled = readDockBool("mru-spaces", default: true)
+        let autoSwooshEnabled = readDockBool("workspaces-auto-swoosh", default: true)
+        SpaceBootLogger.log("Spaces settings dialog opened: mru-spaces=\(mruSpacesEnabled) workspaces-auto-swoosh=\(autoSwooshEnabled)")
+
         let alert = NSAlert()
         alert.messageText = "Recommended macOS Spaces Settings"
         alert.informativeText = """
-        For reliable Space booting with native macOS Spaces, SpaceBoot recommends disabling two Dock defaults:
-        1. Automatically rearrange Spaces based on most recent use (keeps Desktop 1/2/3 order fixed)
-        2. When switching to an application, switch to a Space with open windows (keeps new browser windows on the active Space)
+        SpaceBoot recommends keeping Space order fixed so Desktop 1/2/3 stay predictable. Disabling auto-switching when activating apps is optional — it only helps on single-display multi-Space setups, and leaving it unchecked preserves clicking app icons to jump to their Space.
 
         Optional tip:
         • Enable "Reduce motion" in System Settings → Accessibility → Display for faster Space transitions.
@@ -450,11 +452,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         alert.addButton(withTitle: "Open Display Accessibility")
         alert.addButton(withTitle: "Cancel")
 
+        let mruCheck = NSButton(checkboxWithTitle: "Keep Space order fixed (disable automatic Space rearranging)", target: nil, action: nil)
+        mruCheck.state = .on
+        let swooshCheck = NSButton(checkboxWithTitle: "Disable auto-switching Spaces when activating apps", target: nil, action: nil)
+        swooshCheck.state = autoSwooshEnabled ? .off : .on
+
+        let stack = NSStackView(views: [mruCheck, swooshCheck])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 8
+        stack.translatesAutoresizingMaskIntoConstraints = true
+        let width: CGFloat = 420
+        stack.frame = NSRect(x: 0, y: 0, width: width, height: 50)
+        stack.layoutSubtreeIfNeeded()
+        let fit = stack.fittingSize
+        stack.frame = NSRect(x: 0, y: 0, width: max(width, fit.width), height: fit.height)
+        alert.accessoryView = stack
+
         let response = alert.runModal()
         if response == .alertFirstButtonReturn {
-            runShell("/usr/bin/defaults", ["write", "com.apple.dock", "mru-spaces", "-bool", "false"])
-            runShell("/usr/bin/defaults", ["write", "com.apple.dock", "workspaces-auto-swoosh", "-bool", "false"])
+            let mruValue = mruCheck.state == .on ? "false" : "true"
+            let swooshValue = swooshCheck.state == .on ? "false" : "true"
+            runShell("/usr/bin/defaults", ["write", "com.apple.dock", "mru-spaces", "-bool", mruValue], wait: true)
+            runShell("/usr/bin/defaults", ["write", "com.apple.dock", "workspaces-auto-swoosh", "-bool", swooshValue], wait: true)
             runShell("/usr/bin/killall", ["Dock"])
+            SpaceBootLogger.log("Updated Dock Spaces settings: mru-spaces=\(mruValue) workspaces-auto-swoosh=\(swooshValue)")
             sendNotification(title: "SpaceBoot", body: "Updated macOS Spaces settings and restarted Dock.")
         } else if response == .alertSecondButtonReturn {
             if let url = URL(string: "x-apple.systempreferences:com.apple.preference.universalaccess?Seeing_Display") {
@@ -681,12 +703,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         notifications.post(title: title, body: body)
     }
 
-    private func runShell(_ path: String, _ args: [String]) {
+    private func readDockBool(_ key: String, default defaultValue: Bool) -> Bool {
+        let domain = "com.apple.dock" as CFString
+        CFPreferencesAppSynchronize(domain)
+        if let val = CFPreferencesCopyAppValue(key as CFString, domain) as? Bool {
+            return val
+        }
+        return defaultValue
+    }
+
+    private func runShell(_ path: String, _ args: [String], wait: Bool = false) {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: path)
         process.arguments = args
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
         try? process.run()
+        if wait {
+            process.waitUntilExit()
+        }
     }
 }

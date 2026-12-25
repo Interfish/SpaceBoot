@@ -426,10 +426,13 @@ final class WindowController {
             moveMouse(to: display.cgCenter)
         }
 
-        let windowsOnCurrentSpace = inspector.listAllUserWindows().filter {
+        let allWindows = inspector.listAllUserWindows()
+        let windowsOnCurrentSpace = allWindows.filter {
             $0.spaceIds.contains(display.currentSpaceId)
         }
-        if let topWin = windowsOnCurrentSpace.first {
+        let otherDisplaySpaces = Set(display.allSpaceIds).subtracting([display.currentSpaceId])
+        let multiSpaceAppIds = Set(allWindows.filter { !otherDisplaySpaces.isDisjoint(with: $0.spaceIds) }.map(\.appId))
+        if let topWin = windowsOnCurrentSpace.first(where: { !multiSpaceAppIds.contains($0.appId) }) ?? windowsOnCurrentSpace.first {
             raiseWindow(windowId: topWin.windowId, pid: topWin.pid)
             usleep(80_000)
             return
@@ -485,14 +488,28 @@ final class WindowController {
         return false
     }
 
+    /// Moves the mouse cursor inside `displayUUID` when it currently sits on another display,
+    /// without clicking or changing focus, so apps that inspect the cursor's screen on activation
+    /// stay on the target display.
+    func alignCursor(toDisplay displayUUID: String) {
+        guard let display = inspector.listDisplays().first(where: { $0.uuid == displayUUID }),
+              display.cgFrame.width > 0 else { return }
+        let cursorOnDisplay = CGEvent(source: nil).map { display.cgFrame.contains($0.location) } ?? false
+        if !cursorOnDisplay {
+            moveMouse(to: display.cgCenter)
+        }
+    }
+
     func raiseWindow(windowId: Int, pid: pid_t) {
         guard AXIsProcessTrusted(), let axWindow = findAXWindow(windowId: windowId, pid: pid) else {
             return
         }
-        if let app = NSRunningApplication(processIdentifier: pid) {
-            app.activate()
-        }
+        AXUIElementSetAttributeValue(axWindow, kAXMainAttribute as CFString, kCFBooleanTrue)
         AXUIElementPerformAction(axWindow, kAXRaiseAction as CFString)
+        if let app = NSRunningApplication(processIdentifier: pid), !app.isActive {
+            app.activate()
+            AXUIElementPerformAction(axWindow, kAXRaiseAction as CFString)
+        }
     }
 
     // MARK: - Fullscreen & Split View Control

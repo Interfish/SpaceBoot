@@ -50,7 +50,7 @@ enum SpaceBootConfig {
     static let maxRequestSwitchFailures = 3
     static let missingWindowGraceSeconds: TimeInterval = 5.0
     static let maxPlacementAttempts = 3
-    static let maxRelocationAttempts = 2
+    static let maxRelocationAttempts = 3
     static let relocationJoinTimeoutSeconds: TimeInterval = 3.0
     static let userIdleBeforeSwitchSeconds: TimeInterval = 1.0
     static let promptNudgeDelaySeconds: TimeInterval = 2.0
@@ -110,6 +110,13 @@ struct WindowRect: Codable, Equatable {
         abs(y - other.y) <= tolerance &&
         abs(width - other.width) <= tolerance &&
         abs(height - other.height) <= tolerance
+    }
+
+    func overlaps(_ other: WindowRect) -> Bool {
+        x < other.x + other.width &&
+        x + width > other.x &&
+        y < other.y + other.height &&
+        y + height > other.y
     }
 }
 
