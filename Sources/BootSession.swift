@@ -46,7 +46,10 @@ final class BootSlot {
     let displayName: String
     let spaceIndex: Int
     let targetSpaceId: Int
+    /// True when `targetSpaceId` is the display's home Desktop Space (keeps native + folded slots in one wave).
     let isHomeSpace: Bool
+    /// True only when this slot originally belonged to the display's recorded active Space (wins z-order ties on fold).
+    let wasRecordedHomeSpace: Bool
     let isFullScreenMember: Bool
     weak var fullScreenGroup: FullScreenGroup?
 
@@ -82,6 +85,7 @@ final class BootSlot {
         spaceIndex: Int,
         targetSpaceId: Int,
         isHomeSpace: Bool,
+        wasRecordedHomeSpace: Bool? = nil,
         isFullScreenMember: Bool = false,
         fullScreenGroup: FullScreenGroup? = nil
     ) {
@@ -92,6 +96,7 @@ final class BootSlot {
         self.spaceIndex = spaceIndex
         self.targetSpaceId = targetSpaceId
         self.isHomeSpace = isHomeSpace
+        self.wasRecordedHomeSpace = wasRecordedHomeSpace ?? isHomeSpace
         self.isFullScreenMember = isFullScreenMember
         self.fullScreenGroup = fullScreenGroup
         self.expectedFrame = record.frame
@@ -120,6 +125,8 @@ final class BootSession {
         let total: Int
         /// Apps whose windows are still expected (foreground) or never arrived (background).
         let waitingApps: [String]
+        let createdSpaces: Int
+        let foldedSpaces: Int
     }
 
     private enum HomeTarget {
@@ -132,6 +139,8 @@ final class BootSession {
     private let launcher: AppLauncher
     private let profileName: String
     private let launchMissing: Bool
+    private let createdSpaces: Int
+    private let foldedSpaces: Int
     private let slots: [BootSlot]
     private let fullScreenGroups: [FullScreenGroup]
     private let homeTargets: [HomeTarget]
@@ -169,10 +178,18 @@ final class BootSession {
     private var failedCommandSlots: [ObjectIdentifier: (status: Int32, detail: String)] = [:]
     private var cancelled = false
 
+    private struct BootPlan {
+        let slots: [BootSlot]
+        let groups: [FullScreenGroup]
+        let homes: [HomeTarget]
+        let foldedSpaces: Int
+    }
+
     init(
         profile: SpaceBootProfile,
         displayPairs: [(saved: DisplayLayout, live: LiveDisplayInfo)],
         launchMissing: Bool,
+        createdSpaces: Int = 0,
         inspector: SpaceInspector,
         controller: WindowController,
         launcher: AppLauncher
@@ -182,23 +199,56 @@ final class BootSession {
         self.launcher = launcher
         self.profileName = profile.name
         self.launchMissing = launchMissing
+        self.createdSpaces = createdSpaces
 
+        let plan = Self.buildPlan(displayPairs: displayPairs)
+        self.foldedSpaces = plan.foldedSpaces
+        self.slots = plan.slots
+        self.fullScreenGroups = plan.groups
+        self.homeTargets = plan.homes
+        self.managedSpaceIds = Set(plan.slots.map(\.targetSpaceId))
+    }
+
+    private static func buildPlan(
+        displayPairs: [(saved: DisplayLayout, live: LiveDisplayInfo)]
+    ) -> BootPlan {
         var slots: [BootSlot] = []
         var groups: [FullScreenGroup] = []
         var homes: [HomeTarget] = []
+        var foldedSpaces = 0
 
         for pair in displayPairs {
             let desktopIds = pair.live.desktopSpaceIds
+            let sortedSpaces = pair.saved.spaces
+                .sorted(by: { $0.spaceIndex < $1.spaceIndex })
+                .filter { !$0.windows.isEmpty }
+
+            // Precompute which Desktop Space ID is this display's home target so native + folded slots
+            // sharing `desktopIds.last` are scheduled in the same wave without redundant switches.
+            let displayHomeDesktopId = resolveHomeDesktopSpaceId(
+                for: pair.saved,
+                sortedSpaces: sortedSpaces,
+                desktopIds: desktopIds
+            )
             var desktopRank = 0
             var displayHome: HomeTarget?
 
-            for space in pair.saved.spaces.sorted(by: { $0.spaceIndex < $1.spaceIndex }) where !space.windows.isEmpty {
-                let isHome = space.spaceIndex == pair.saved.activeSpaceIndex
+            for space in sortedSpaces {
+                let recordedHome = space.spaceIndex == pair.saved.activeSpaceIndex
                 switch space.effectiveKind {
                 case .desktop:
-                    guard desktopRank < desktopIds.count else { continue }
-                    let targetSpaceId = desktopIds[desktopRank]
+                    let targetSpaceId: Int
+                    if desktopRank < desktopIds.count {
+                        targetSpaceId = desktopIds[desktopRank]
+                    } else if let fallbackId = desktopIds.last {
+                        targetSpaceId = fallbackId
+                        foldedSpaces += 1
+                        SpaceBootLogger.log("BootSession: folding overflow Desktop space[\(space.spaceIndex)] on \(pair.saved.displayName) onto last Desktop sp=\(fallbackId)")
+                    } else {
+                        continue
+                    }
                     desktopRank += 1
+                    let inHomeWave = (targetSpaceId == displayHomeDesktopId)
                     for record in space.windows {
                         slots.append(BootSlot(
                             record: record,
@@ -207,10 +257,11 @@ final class BootSession {
                             displayName: pair.saved.displayName,
                             spaceIndex: space.spaceIndex,
                             targetSpaceId: targetSpaceId,
-                            isHomeSpace: isHome
+                            isHomeSpace: inHomeWave,
+                            wasRecordedHomeSpace: recordedHome
                         ))
                     }
-                    if isHome {
+                    if recordedHome {
                         displayHome = .desktop(displayUUID: pair.live.uuid, spaceId: targetSpaceId)
                     }
 
@@ -223,7 +274,7 @@ final class BootSession {
                         kind: groupKind,
                         splitRatio: groupKind == .split ? space.splitRatio : nil,
                         stagingSpaceId: stagingId,
-                        isHomeSpace: isHome
+                        isHomeSpace: recordedHome
                     )
                     let targetRecords = groupKind == .split ? Array(space.windows.prefix(2)) : Array(space.windows.prefix(1))
                     for record in targetRecords {
@@ -234,7 +285,8 @@ final class BootSession {
                             displayName: pair.saved.displayName,
                             spaceIndex: space.spaceIndex,
                             targetSpaceId: stagingId,
-                            isHomeSpace: isHome,
+                            isHomeSpace: recordedHome,
+                            wasRecordedHomeSpace: recordedHome,
                             isFullScreenMember: true,
                             fullScreenGroup: group
                         )
@@ -242,7 +294,7 @@ final class BootSession {
                         slots.append(slot)
                     }
                     groups.append(group)
-                    if isHome {
+                    if recordedHome {
                         displayHome = .fullScreenGroup(displayUUID: pair.live.uuid, group: group)
                     }
                 }
@@ -250,14 +302,29 @@ final class BootSession {
 
             if let displayHome {
                 homes.append(displayHome)
-            } else if !desktopIds.isEmpty {
-                homes.append(.desktop(displayUUID: pair.live.uuid, spaceId: desktopIds[0]))
+            } else if let firstDesktop = desktopIds.first {
+                homes.append(.desktop(displayUUID: pair.live.uuid, spaceId: firstDesktop))
             }
         }
-        self.slots = slots
-        self.fullScreenGroups = groups
-        self.homeTargets = homes
-        self.managedSpaceIds = Set(slots.map(\.targetSpaceId))
+
+        return BootPlan(slots: slots, groups: groups, homes: homes, foldedSpaces: foldedSpaces)
+    }
+
+    private static func resolveHomeDesktopSpaceId(
+        for saved: DisplayLayout,
+        sortedSpaces: [SpaceLayout],
+        desktopIds: [Int]
+    ) -> Int? {
+        guard !desktopIds.isEmpty else { return nil }
+        var rank = 0
+        for space in sortedSpaces where space.effectiveKind == .desktop {
+            let targetId = rank < desktopIds.count ? desktopIds[rank] : desktopIds[desktopIds.count - 1]
+            if space.spaceIndex == saved.activeSpaceIndex {
+                return targetId
+            }
+            rank += 1
+        }
+        return desktopIds.first
     }
 
     var isCancelled: Bool {
@@ -339,17 +406,37 @@ final class BootSession {
             }
         }
 
-        let placed = countPlacedOnTarget()
-        let missed = orderedUnique(pendingAtForegroundEnd.filter { $0.windowId == nil }.map(\.record.appName))
+        let liveById = Dictionary(
+            inspector.listAllUserWindows().map { ($0.windowId, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let placed = countPlacedOnTarget(liveById: liveById)
+        let missed = orderedUnique(
+            pendingAtForegroundEnd
+                .filter { !isSlotPlacedOnTarget($0, liveById: liveById) }
+                .map(\.record.appName)
+        )
         SpaceBootLogger.log("=== APPLY BACKGROUND DONE profile=\(profileName) placed=\(placed)/\(slots.count) missed=\(missed) cancelled=\(isCancelled) elapsed=\(elapsedText) ===")
         guard !isCancelled else { return }
-        completion?(Summary(placed: placed, total: slots.count, waitingApps: missed))
+        completion?(Summary(
+            placed: placed,
+            total: slots.count,
+            waitingApps: missed,
+            createdSpaces: createdSpaces,
+            foldedSpaces: foldedSpaces
+        ))
     }
 
     // MARK: - Scheduling
 
     /// One scheduling round. Returns true if it acted, so the caller schedules again right away.
     private func step() -> Bool {
+        autoreleasepool {
+            stepOnce()
+        }
+    }
+
+    private func stepOnce() -> Bool {
         let now = Date()
         let displays = inspector.listDisplays()
         let windows = inspector.listAllUserWindows()
@@ -431,11 +518,12 @@ final class BootSession {
         return allowSwitch ? candidates.first(where: { !held.contains($0.displayUUID) }) : nil
     }
 
-    /// Without a helper display, a window can only reach its Space by opening there: while a launch on a
-    /// display's visible Space is still opening its window, that display must not be switched away.
+    /// Without a helper display or single-display relocation, a window can only reach its Space by opening there:
+    /// while a launch on a display's visible Space is still opening its window, that display must not be switched away.
     private func heldDisplays(displays: [LiveDisplayInfo], now: Date) -> Set<String> {
         var held: Set<String> = []
-        for display in displays where !hasHelper(for: display.uuid, displays: displays) {
+        let singleDisplayCapable = controller.supportsSingleDisplayRelocation
+        for display in displays where !hasHelper(for: display.uuid, displays: displays) && !singleDisplayCapable {
             if slots.contains(where: { slot in
                 slot.isOpen && slot.displayUUID == display.uuid && slot.targetSpaceId == display.currentSpaceId &&
                     (slot.requestInFlightUntil.map { now < $0 } ?? false)
@@ -448,15 +536,18 @@ final class BootSession {
 
     /// A helper display (any other display showing a Desktop Space) is what lets a window change Space later.
     private func hasHelper(for displayUUID: String, displays: [LiveDisplayInfo]) -> Bool {
-        displays.contains { $0.uuid != displayUUID && $0.cgFrame.width > 0 && $0.desktopSpaceIds.contains($0.currentSpaceId) }
+        inspector.helperDisplay(for: displayUUID, in: displays) != nil
     }
 
     /// Whether `win` can be brought onto `slot`'s Space: it is already there, it sits on another display
-    /// (a straight cross-display move), or its display has a helper display to bounce through.
+    /// (a straight cross-display move), its display has a helper display to bounce through, or
+    /// `SingleDisplayRelocator` can relocate it across Spaces on the same display.
     private func canReach(_ slot: BootSlot, from win: LiveWindowInfo, displays: [LiveDisplayInfo]) -> Bool {
         if win.spaceIds.contains(slot.targetSpaceId) { return true }
         if let source = displays.first(where: { d in win.spaceIds.contains(where: d.desktopSpaceIds.contains) }) {
-            return source.uuid != slot.displayUUID || hasHelper(for: source.uuid, displays: displays)
+            return source.uuid != slot.displayUUID
+                || hasHelper(for: source.uuid, displays: displays)
+                || controller.canRelocateOnSingleDisplay
         }
         if slot.isFullScreenMember, inspector.fullScreenSpace(hostingWindow: win.windowId, in: displays) != nil {
             return true
@@ -585,6 +676,9 @@ final class BootSession {
     }
 
     private func userIsIdle() -> Bool {
+        if CGEventSource.buttonState(.hidSystemState, button: .left) {
+            return false
+        }
         guard let anyInput = CGEventType(rawValue: UInt32.max) else { return true }
         let idle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: anyInput)
         return idle >= SpaceBootConfig.userIdleBeforeSwitchSeconds
@@ -600,12 +694,15 @@ final class BootSession {
                   !runningAtStart.contains(slot.appId) else { return false }
             return seen.insert(slot.appId).inserted
         }
-        // Launch up front only apps whose every target Space stays reachable wherever their window opens: its
-        // display has a single Desktop, or a helper display to bounce through.
+        // Launch up front any app whose target Spaces stay reachable wherever its window opens: single Desktop,
+        // a helper display to bounce through, or an active single-display relocation tier.
+        let singleDisplayCapable = controller.supportsSingleDisplayRelocation
         let plan = coldApps.filter { app in
             let reachable = slots.filter { $0.isOpen && $0.appId == app.appId }.allSatisfy { slot in
                 guard let display = displays.first(where: { $0.uuid == slot.displayUUID }) else { return false }
-                return display.desktopSpaceIds.count == 1 || hasHelper(for: slot.displayUUID, displays: displays)
+                return display.desktopSpaceIds.count == 1
+                    || hasHelper(for: slot.displayUUID, displays: displays)
+                    || singleDisplayCapable
             }
             if !reachable { deferredApps.insert(app.appId) }
             return reachable
@@ -624,6 +721,7 @@ final class BootSession {
             for (i, slot) in plan.enumerated() {
                 if isCancelled { break }
                 if i > 0 { Thread.sleep(forTimeInterval: SpaceBootConfig.coldLaunchStaggerSeconds) }
+                if isCancelled { break }
                 let outcome = launcher.coldLaunchIfNeeded(appId: slot.appId, spec: slot.record.launch!)
 
                 stateLock.lock()
@@ -713,6 +811,7 @@ final class BootSession {
             place(slot, allowSwitch: false)
         case .reopened:
             readyAtStart.remove(slot.appId)
+            lastArrivalAt[slot.appId] = nil
             stateLock.lock()
             if launchStartedAt[slot.appId] == nil {
                 launchStartedAt[slot.appId] = Date()
@@ -721,7 +820,7 @@ final class BootSession {
             SpaceBootLogger.log("Reopened \(slot.record.appName) via LaunchServices for \(slot.label); waiting for its main window")
             // On multi-display, release immediately so other apps aren't stalled behind a login/splash prompt;
             // on single-display (no helper), keep requestInFlightUntil so heldDisplays holds this Space briefly.
-            if hasHelper(for: slot.displayUUID, displays: inspector.listDisplays()) {
+            if hasHelper(for: slot.displayUUID, displays: inspector.listDisplays()) || controller.supportsSingleDisplayRelocation {
                 slot.requestInFlightUntil = nil
             }
         case .singleWindowAlreadyOpen:
@@ -776,7 +875,14 @@ final class BootSession {
             slot.requestInFlightUntil = nil
             return
         }
-        SpaceBootLogger.log("\(slot.record.appName) is a single-window app whose window is already used; skipping \(slot.label)")
+        if let unreachable = appWindows.first(where: { win in
+            !claimedIds.contains(win.windowId) && !rejectedIds.contains(win.windowId) &&
+                controller.isLikelyMainWindow(win, expectedFrame: slot.record.frame)
+        }) {
+            SpaceBootLogger.log("\(slot.record.appName) is a single-window app whose open window wid=\(unreachable.windowId) on sp=\(unreachable.spaceIds) cannot be moved to \(slot.label); skipping")
+        } else {
+            SpaceBootLogger.log("\(slot.record.appName) is a single-window app whose window is already used by another slot; skipping \(slot.label)")
+        }
         slot.gaveUp = true
     }
 
@@ -856,13 +962,20 @@ final class BootSession {
             }
         }
 
-        // Pass 2: Reuse unclaimed open windows across managed Spaces (or FullscreenGroup member slots), each for
-        // the recorded window it resembles most.
+        // Pass 2: Reuse unclaimed open windows across managed Spaces (or from unmanaged Spaces when we won't
+        // launch a replacement or when a single-slot app has exactly one unclaimed window), each for the
+        // recorded window it resembles most.
+        let openSlots = slots.filter(\.isOpen)
+        let openCountByApp = Dictionary(grouping: openSlots, by: \.appId).mapValues(\.count)
         let strays = windows.filter { !claimedIds.contains($0.windowId) }
-        let reuse = assignByResemblance(slots.filter(\.isOpen), to: strays) { slot, win in
-            let allowedOnDesktop = win.spaceIds.contains(where: managedSpaceIds.contains)
+        let strayCountByApp = Dictionary(grouping: strays, by: \.appId).mapValues(\.count)
+
+        let reuse = assignByResemblance(openSlots, to: strays) { slot, win in
+            let allowedOnManagedDesktop = win.spaceIds.contains(where: managedSpaceIds.contains)
             let allowedInFs = slot.isFullScreenMember && fullScreenWindowIds.contains(win.windowId)
-            guard allowedOnDesktop || allowedInFs else { return false }
+            let allowedUnmanagedReuse = (!launchMissing || slot.record.launch == nil)
+                || (openCountByApp[slot.appId] == 1 && strayCountByApp[slot.appId] == 1 && !fullScreenWindowIds.contains(win.windowId))
+            guard allowedOnManagedDesktop || allowedInFs || allowedUnmanagedReuse else { return false }
             return canReach(slot, from: win, displays: displays) &&
                 controller.isLikelyMainWindow(win, expectedFrame: slot.record.frame)
         }
@@ -1111,7 +1224,15 @@ final class BootSession {
         }
 
         if inspector.fullScreenSpace(hostingWindow: wid) != nil {
-            _ = controller.exitFullScreen(windowId: wid, pid: win.pid)
+            if !controller.exitFullScreen(windowId: wid, pid: win.pid) {
+                slot.placementFailures += 1
+                if slot.placementFailures < SpaceBootConfig.maxPlacementAttempts {
+                    slot.notBefore = Date().addingTimeInterval(2.0 * Double(slot.placementFailures))
+                    SpaceBootLogger.log("Could not exit fullscreen for wid=\(wid) (\(slot.label)); retrying shortly")
+                    return
+                }
+                slot.relocationExhausted = true
+            }
         }
 
         let onTarget = controller.relocateWindow(
@@ -1128,6 +1249,7 @@ final class BootSession {
                 SpaceBootLogger.log("Could not move wid=\(wid) to \(slot.label) (attempt \(slot.placementFailures)); retrying shortly")
                 return
             }
+            slot.relocationExhausted = true
             SpaceBootLogger.log("Could not move wid=\(wid) to \(slot.label) after \(slot.placementFailures) attempts; leaving it on sp=\(inspector.spaceIds(forWindow: wid))")
         }
 
@@ -1136,10 +1258,13 @@ final class BootSession {
         acceptClampedFrame(slot)
         SpaceBootLogger.log("Placed wid=\(wid) \(slot.label)\(moved ? " (moved from sp=\(win.spaceIds))" : "") onTarget=\(onTarget)")
 
-        // Restacking raises (activates) apps: skip it on the Space the user is looking at in the background phase.
+        // Only restack right away if the target Space is actually visible now (silent moves like Tier 2a/2b
+        // leave another Space showing, so raising windows immediately would trigger macOS auto-swoosh).
         if onTarget {
             spacesNeedingRestack.insert(slot.targetSpaceId)
-            if !isBackground || !targetWasVisible {
+            let targetNowVisible = inspector.listDisplays()
+                .first(where: { $0.uuid == slot.displayUUID })?.currentSpaceId == slot.targetSpaceId
+            if targetNowVisible && (!isBackground || !targetWasVisible) {
                 restackSpaceIfReady(slot.targetSpaceId, displayUUID: slot.displayUUID)
             }
         }
@@ -1294,6 +1419,13 @@ final class BootSession {
         restackSpace(spaceId, displayUUID: displayUUID)
     }
 
+    /// Strict front-to-back stacking rank (smaller = further in front).
+    /// Keeps recorded home-space windows above folded overflow Spaces, preserves Space order across folded
+    /// Spaces, and resolves every tie deterministically by `record.zIndex` then profile `order`.
+    static func frontToBackRank(for slot: BootSlot) -> (Int, Int, Int, Int) {
+        (slot.wasRecordedHomeSpace ? 0 : 1, slot.spaceIndex, slot.record.zIndex, slot.order)
+    }
+
     /// Restores recorded stacking on `spaceId` only when overlapping windows are out of order,
     /// aligning the cursor to the target display first so activation stays on that display.
     private func restackSpace(_ spaceId: Int, displayUUID: String) {
@@ -1302,6 +1434,7 @@ final class BootSession {
         let liveById = Dictionary(liveWindows.map { ($0.windowId, $0) }, uniquingKeysWith: { first, _ in first })
         let liveOrder = Dictionary(liveWindows.enumerated().map { ($0.element.windowId, $0.offset) }, uniquingKeysWith: { first, _ in first })
 
+        // Sort back-to-front so raising each peer leaves the smallest frontToBackRank on top.
         let peers = slots.filter { slot in
             guard slot.targetSpaceId == spaceId,
                   !slot.isFullScreenMember,
@@ -1311,7 +1444,7 @@ final class BootSession {
                 return false
             }
             return live.spaceIds.contains(spaceId)
-        }.sorted { $0.record.zIndex > $1.record.zIndex }
+        }.sorted { Self.frontToBackRank(for: $0) > Self.frontToBackRank(for: $1) }
         guard peers.count >= 2 else { return }
 
         var overlappingPairs: [(front: BootSlot, back: BootSlot)] = []
@@ -1319,10 +1452,9 @@ final class BootSession {
             for j in (i + 1)..<peers.count {
                 let a = peers[i]
                 let b = peers[j]
-                if a.record.frame.overlaps(b.record.frame) && a.record.zIndex != b.record.zIndex {
-                    let front = a.record.zIndex < b.record.zIndex ? a : b
-                    let back = a.record.zIndex < b.record.zIndex ? b : a
-                    overlappingPairs.append((front: front, back: back))
+                if a.record.frame.overlaps(b.record.frame) {
+                    let aInFront = Self.frontToBackRank(for: a) < Self.frontToBackRank(for: b)
+                    overlappingPairs.append((front: aInFront ? a : b, back: aInFront ? b : a))
                 }
             }
         }
@@ -1569,29 +1701,33 @@ final class BootSession {
 
     // MARK: - Helpers
 
-    private func countPlacedOnTarget() -> Int {
-        let liveById = Dictionary(
+    private func isSlotPlacedOnTarget(_ slot: BootSlot, liveById: [Int: LiveWindowInfo]) -> Bool {
+        guard let wid = slot.windowId, slot.placedAt != nil else { return false }
+        if slot.isFullScreenMember {
+            if let fsId = slot.fullScreenGroup?.liveFullScreenSpaceId, let win = liveById[wid] {
+                return win.spaceIds.contains(fsId)
+            }
+            return slot.fullScreenGroup?.completed == true
+        }
+        guard let win = liveById[wid] else { return false }
+        return win.spaceIds.contains(slot.targetSpaceId)
+    }
+
+    private func countPlacedOnTarget(liveById: [Int: LiveWindowInfo]? = nil) -> Int {
+        let lookup = liveById ?? Dictionary(
             inspector.listAllUserWindows().map { ($0.windowId, $0) },
             uniquingKeysWith: { first, _ in first }
         )
-        return slots.filter { slot in
-            guard let wid = slot.windowId, slot.placedAt != nil else { return false }
-            if slot.isFullScreenMember {
-                if let fsId = slot.fullScreenGroup?.liveFullScreenSpaceId, let win = liveById[wid] {
-                    return win.spaceIds.contains(fsId)
-                }
-                return slot.fullScreenGroup?.completed == true
-            }
-            guard let win = liveById[wid] else { return false }
-            return win.spaceIds.contains(slot.targetSpaceId)
-        }.count
+        return slots.filter { isSlotPlacedOnTarget($0, liveById: lookup) }.count
     }
 
     private func makeSummary() -> Summary {
         Summary(
             placed: countPlacedOnTarget(),
             total: slots.count,
-            waitingApps: orderedUnique(slots.filter(\.isOpen).map(\.record.appName))
+            waitingApps: orderedUnique(slots.filter(\.isOpen).map(\.record.appName)),
+            createdSpaces: createdSpaces,
+            foldedSpaces: foldedSpaces
         )
     }
 

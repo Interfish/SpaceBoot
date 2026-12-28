@@ -23,6 +23,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var isSwitchingSpace = false
     /// Latest interactive switch asked for while another one was still running (main thread only).
     private var pendingSwitch: SwitchRequest?
+    private var signalSources: [DispatchSourceSignal] = []
 
     private enum SwitchRequest {
         case hotkey(slotIndex: Int)
@@ -42,6 +43,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        WindowController.clearStuckDockDragState()
+        installTerminationSignalHandlers()
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         updateStatusIcon(busy: false)
 
@@ -57,8 +60,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        profileManager.cancelActiveBoot()
+        controller.withSpaceLock {
+            WindowController.clearStuckDockDragState()
+        }
         stopBusyIconAnimation()
         hotKeyManager.unregister()
+    }
+
+    /// Catches SIGTERM/SIGINT (e.g. `killall SpaceBoot` during updates) so an active boot cancels and
+    /// any in-flight Dock drag session is released cleanly before exit.
+    private func installTerminationSignalHandlers() {
+        for sig in [SIGTERM, SIGINT] {
+            signal(sig, SIG_IGN)
+            let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+            source.setEventHandler { [weak self] in
+                self?.profileManager.cancelActiveBoot()
+                self?.controller.withSpaceLock {
+                    WindowController.clearStuckDockDragState()
+                }
+                NSApplication.shared.terminate(nil)
+            }
+            source.resume()
+            signalSources.append(source)
+        }
     }
 
     // MARK: - Runtime Global Hotkeys (Option+1..9 & Option+Shift+B)
@@ -509,6 +534,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Records a profile. Its ⌥1–⌥9 order keeps the previous one (or starts from the current order) and can be
     /// changed later from the profile's "Edit Hotkey Order…".
     private func performRecord(named name: String) {
+        guard !isBusy else {
+            SpaceBootLogger.log("Record of '\(name)' ignored: a boot is currently in progress")
+            return
+        }
         do {
             let liveOrder = orderStore.orderedSlots(from: inspector.listDisplays()).map(\.key)
             let recorded = try profileManager.recordProfile(named: name, liveHotkeyOrder: liveOrder)
@@ -553,7 +582,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// Points ⌥1–⌥9 at a profile's Spaces in its order (`liveSlots`: where each recorded Space is right now).
     private func applyHotkeyOrder(_ order: [SpaceSlotKey], of profile: SpaceBootProfile, liveSlots: [SpaceSlotKey: SpaceSlotKey]) {
-        let liveOrder = order.compactMap { liveSlots[$0] }
+        var seenLive: Set<SpaceSlotKey> = []
+        let liveOrder = order.compactMap { liveSlots[$0] }.filter { seenLive.insert($0).inserted }
         guard !liveOrder.isEmpty else { return }
         orderStore.updateOrder(liveOrder)
         let names = Dictionary(profile.displays.map { ($0.displayUUID, $0.displayName) }, uniquingKeysWith: { first, _ in first })
@@ -597,10 +627,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         of: profile,
                         liveSlots: self.profileManager.bootedLiveSlots(for: profile)
                     )
-                    var body = "\"\(profile.name)\" restored \(summary.placed)/\(summary.total) windows."
-                    if !summary.waitingApps.isEmpty {
-                        body += " Waiting for \(summary.waitingApps.joined(separator: ", ")) — they will be placed as soon as they open."
-                    }
+                    let body = self.formatBootCompletionMessage(profileName: profile.name, summary: summary)
                     self.sendNotification(title: "SpaceBoot Complete", body: body)
                 }
             } catch let actionError as ProfileActionError {
@@ -625,6 +652,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             }
         }
+    }
+
+    private func formatBootCompletionMessage(profileName: String, summary: BootSession.Summary) -> String {
+        var spaceNotes: [String] = []
+        if summary.createdSpaces > 0 {
+            let noun = summary.createdSpaces == 1 ? "Desktop Space" : "Desktop Spaces"
+            spaceNotes.append("added \(summary.createdSpaces) \(noun)")
+        }
+        if summary.foldedSpaces > 0 {
+            let noun = summary.foldedSpaces == 1 ? "overflow Space" : "overflow Spaces"
+            spaceNotes.append("folded \(summary.foldedSpaces) \(noun) onto the last Desktop")
+        }
+
+        let suffix = spaceNotes.isEmpty ? "" : " (\(spaceNotes.joined(separator: "; ")))"
+        var body = "\"\(profileName)\" restored \(summary.placed)/\(summary.total) windows\(suffix)."
+        if !summary.waitingApps.isEmpty {
+            body += " Waiting for \(summary.waitingApps.joined(separator: ", ")) — they will be placed as soon as they open."
+        }
+        return body
     }
 
     private func setBusy(_ busy: Bool) {

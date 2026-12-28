@@ -18,7 +18,7 @@ enum ProfileActionError: LocalizedError {
             return "Required display(s) not connected: \(names.joined(separator: ", "))."
         case .insufficientSpaces(let items):
             let details = items.map { "\($0.displayName): has \($0.current) desktop(s), profile requires \($0.required)" }
-            return "Not enough Desktop Spaces:\n" + details.joined(separator: "\n") + "\n\nAdd the missing Desktop Spaces in Mission Control and try again."
+            return "Unable to ensure a Desktop Space automatically:\n" + details.joined(separator: "\n") + "\n\nAdd at least one Desktop Space in Mission Control and try again."
         case .spaceShortcutsDisabled:
             return "Mission Control Space-switching shortcuts are disabled. Enable \"Move left a space\" / \"Move right a space\" (or \"Switch to Desktop N\") in System Settings → Keyboard Shortcuts → Mission Control."
         }
@@ -30,6 +30,7 @@ enum ProfileActionError: LocalizedError {
 final class ProfileManager {
     private let inspector: SpaceInspector
     private let controller: WindowController
+    private let spaceProvisioner: SpaceProvisioner
     private let launcher = AppLauncher()
     private let bootLock = NSLock()
     private var activeBoot: BootSession?
@@ -37,6 +38,15 @@ final class ProfileManager {
     init(inspector: SpaceInspector, controller: WindowController) {
         self.inspector = inspector
         self.controller = controller
+        self.spaceProvisioner = SpaceProvisioner(inspector: inspector)
+    }
+
+    func cancelActiveBoot() {
+        bootLock.lock()
+        let boot = activeBoot
+        activeBoot = nil
+        bootLock.unlock()
+        boot?.cancel()
     }
 
     // MARK: - Persistence
@@ -245,18 +255,19 @@ final class ProfileManager {
     func bootedLiveSlots(for profile: SpaceBootProfile) -> [SpaceSlotKey: SpaceSlotKey] {
         guard profile.hotkeyOrder != nil else { return [:] }
         let liveDisplays = inspector.listDisplays()
+        let matched = inspector.matchLiveDisplays(for: profile.displays, in: liveDisplays).matched
         var liveSlots: [SpaceSlotKey: SpaceSlotKey] = [:]
 
-        for saved in profile.displays {
-            guard let live = inspector.matchLiveDisplay(for: saved, in: liveDisplays) else { continue }
+        for (saved, live) in matched {
             let liveDesktopIndices = live.spaces.indices.filter { live.spaces[$0].kind == .desktop }
             var usedLiveIndices: Set<Int> = []
             var desktopRank = 0
 
-            for space in saved.spaces where !space.windows.isEmpty {
+            for space in saved.spaces.sorted(by: { $0.spaceIndex < $1.spaceIndex }) where !space.windows.isEmpty {
                 let recordedKey = SpaceSlotKey(displayUUID: saved.displayUUID, spaceIndex: space.spaceIndex)
                 switch space.effectiveKind {
                 case .desktop:
+                    // Omit folded overflow Desktops instead of mapping two recorded Spaces onto the same live slot.
                     if desktopRank < liveDesktopIndices.count {
                         let liveIdx = liveDesktopIndices[desktopRank]
                         liveSlots[recordedKey] = SpaceSlotKey(displayUUID: live.uuid, spaceIndex: liveIdx)
@@ -278,8 +289,9 @@ final class ProfileManager {
                     if let idx = matchedIdx {
                         liveSlots[recordedKey] = SpaceSlotKey(displayUUID: live.uuid, spaceIndex: idx)
                         usedLiveIndices.insert(idx)
-                    } else if space.spaceIndex < live.spaces.count {
+                    } else if space.spaceIndex < live.spaces.count, !usedLiveIndices.contains(space.spaceIndex) {
                         liveSlots[recordedKey] = SpaceSlotKey(displayUUID: live.uuid, spaceIndex: space.spaceIndex)
+                        usedLiveIndices.insert(space.spaceIndex)
                     }
                 }
             }
@@ -320,54 +332,18 @@ final class ProfileManager {
         guard inspector.isAvailable else { throw ProfileActionError.skyLightUnavailable }
         guard AXIsProcessTrusted() else { throw ProfileActionError.missingAccessibility }
 
-        let liveDisplays = inspector.listDisplays()
+        let initialPairs = try resolveDisplayPairs(for: profile, in: inspector.listDisplays())
 
-        var displayPairs: [(saved: DisplayLayout, live: LiveDisplayInfo)] = []
-        var missingDisplayNames: [String] = []
-        for savedDisplay in profile.displays {
-            if let live = inspector.matchLiveDisplay(for: savedDisplay, in: liveDisplays) {
-                displayPairs.append((savedDisplay, live))
-            } else {
-                missingDisplayNames.append(savedDisplay.displayName)
-            }
-        }
-        if !missingDisplayNames.isEmpty {
-            throw ProfileActionError.missingDisplays(missingDisplayNames)
-        }
+        // Validate Space-switching shortcuts BEFORE provisioning so we never flash Mission Control only to fail.
+        try validateSpaceShortcuts(for: initialPairs)
 
-        var insufficient: [(String, Int, Int)] = []
-        for pair in displayPairs {
-            let requiredDesktops = pair.saved.requiredDesktopSpaceCount
-            let hasAnyNonEmpty = pair.saved.spaces.contains { !$0.windows.isEmpty }
-            let neededDesktops = hasAnyNonEmpty ? max(1, requiredDesktops) : requiredDesktops
-            if pair.live.desktopSpaceIds.count < neededDesktops {
-                insufficient.append((pair.saved.displayName, pair.live.desktopSpaceIds.count, neededDesktops))
-            }
-        }
-        if !insufficient.isEmpty {
-            throw ProfileActionError.insufficientSpaces(insufficient)
-        }
-
-        let hasFullScreen = displayPairs.contains { pair in
-            pair.saved.spaces.contains { $0.effectiveKind != .desktop && !$0.windows.isEmpty }
-        }
-        let needsSpaceSwitch = hasFullScreen || displayPairs.contains { pair in
-            pair.saved.spaces.filter { !$0.windows.isEmpty }.count > 1 ||
-            pair.saved.spaces.contains { !$0.windows.isEmpty && $0.spaceIndex != (pair.live.currentDesktopIndex ?? -1) }
-        }
-        if needsSpaceSwitch {
-            let hotKeys = SymbolicHotKeys()
-            let hasStepShortcuts = hotKeys.moveLeftShortcut() != nil && hotKeys.moveRightShortcut() != nil
-            let hasAnyDirect = (0..<16).contains { hotKeys.directDesktopShortcut(globalIndex: $0) != nil }
-            if !hasStepShortcuts && !hasAnyDirect {
-                throw ProfileActionError.spaceShortcutsDisabled
-            }
-        }
+        let provisioned = try provisionMissingSpaces(for: profile, initialPairs: initialPairs)
 
         let session = BootSession(
             profile: profile,
-            displayPairs: displayPairs,
+            displayPairs: provisioned.pairs,
             launchMissing: launchMissing,
+            createdSpaces: provisioned.addedCount,
             inspector: inspector,
             controller: controller,
             launcher: launcher
@@ -386,6 +362,75 @@ final class ProfileManager {
             }
         }
         return summary
+    }
+
+    private func resolveDisplayPairs(
+        for profile: SpaceBootProfile,
+        in liveDisplays: [LiveDisplayInfo]
+    ) throws -> [(saved: DisplayLayout, live: LiveDisplayInfo)] {
+        let result = inspector.matchLiveDisplays(for: profile.displays, in: liveDisplays)
+        guard result.missingNames.isEmpty else {
+            throw ProfileActionError.missingDisplays(result.missingNames)
+        }
+        return result.matched
+    }
+
+    private func validateSpaceShortcuts(for displayPairs: [(saved: DisplayLayout, live: LiveDisplayInfo)]) throws {
+        let hasFullScreen = displayPairs.contains { pair in
+            pair.saved.spaces.contains { $0.effectiveKind != .desktop && !$0.windows.isEmpty }
+        }
+        let needsSpaceSwitch = hasFullScreen || displayPairs.contains { pair in
+            pair.saved.effectiveRequiredDesktopSpaceCount > 1 ||
+            pair.saved.spaces.contains { !$0.windows.isEmpty && $0.spaceIndex != (pair.live.currentDesktopIndex ?? -1) }
+        }
+        guard needsSpaceSwitch else { return }
+
+        let hotKeys = SymbolicHotKeys()
+        let hasStepShortcuts = hotKeys.moveLeftShortcut() != nil && hotKeys.moveRightShortcut() != nil
+        if hasStepShortcuts { return }
+
+        // Direct Desktop shortcuts cannot navigate to/from Fullscreen Spaces without step shortcuts.
+        if hasFullScreen {
+            throw ProfileActionError.spaceShortcutsDisabled
+        }
+
+        // Without step shortcuts, every Desktop Space the profile needs must have its direct shortcut enabled.
+        var globalOffset = 0
+        for pair in displayPairs {
+            let targetDesktopCount = min(pair.saved.effectiveRequiredDesktopSpaceCount, SpaceBootConfig.maxSpacesPerDisplay)
+            for localIdx in 0..<targetDesktopCount {
+                if hotKeys.directDesktopShortcut(globalIndex: globalOffset + localIdx) == nil {
+                    throw ProfileActionError.spaceShortcutsDisabled
+                }
+            }
+            globalOffset += max(pair.live.desktopSpaceIds.count, targetDesktopCount)
+        }
+    }
+
+    private func provisionMissingSpaces(
+        for profile: SpaceBootProfile,
+        initialPairs: [(saved: DisplayLayout, live: LiveDisplayInfo)]
+    ) throws -> (pairs: [(saved: DisplayLayout, live: LiveDisplayInfo)], addedCount: Int) {
+        let result = spaceProvisioner.ensureDesktopSpaces(for: initialPairs)
+        let refreshedPairs = try resolveDisplayPairs(for: profile, in: result.updatedLiveDisplays)
+
+        for shortfall in result.shortfalls {
+            let reason = shortfall.cappedAtOSLimit
+                ? "macOS \(SpaceBootConfig.maxSpacesPerDisplay)-Space limit"
+                : "Mission Control could not add Space"
+            SpaceBootLogger.log("SpaceProvisioner: \(shortfall.displayName) has \(shortfall.available)/\(shortfall.required) Desktop(s) (\(reason)); overflow Spaces will fold onto the last Desktop")
+        }
+
+        // Only abort if a display requiring windows literally has zero Desktop Spaces at all.
+        let zeroDesktopDisplays: [(String, Int, Int)] = refreshedPairs.compactMap { pair in
+            let needed = pair.saved.effectiveRequiredDesktopSpaceCount
+            guard needed > 0, pair.live.desktopSpaceIds.isEmpty else { return nil }
+            return (pair.saved.displayName, 0, needed)
+        }
+        if !zeroDesktopDisplays.isEmpty {
+            throw ProfileActionError.insufficientSpaces(zeroDesktopDisplays)
+        }
+        return (refreshedPairs, result.addedCount)
     }
 
     // MARK: - Private Helpers

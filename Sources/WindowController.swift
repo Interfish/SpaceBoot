@@ -3,13 +3,11 @@ import ApplicationServices
 import CoreGraphics
 import Foundation
 
-@_silgen_name("_AXUIElementGetWindow")
-func _AXUIElementGetWindow(_ element: AXUIElement, _ windowID: UnsafeMutablePointer<CGWindowID>) -> AXError
-
 /// Controls native Spaces navigation (dynamically reading the user's macOS Mission Control shortcuts),
-/// AX window metadata inspection, and verified cross-display window placement/z-order.
-final class WindowController {
+/// AX window metadata inspection, and verified cross-Space window placement/z-order.
+final class WindowController: SingleDisplayRelocationHost {
     private let inspector: SpaceInspector
+    private let singleDisplayRelocator: SingleDisplayRelocator
     private var loggedFilteredWindowIds: Set<Int> = []
     private let logFilterLock = NSLock()
     /// Serializes every Space switch and multi-step window move: while one window is being placed,
@@ -18,6 +16,19 @@ final class WindowController {
 
     init(inspector: SpaceInspector) {
         self.inspector = inspector
+        self.singleDisplayRelocator = SingleDisplayRelocator(inspector: inspector)
+    }
+
+    static func clearStuckDockDragState() {
+        SingleDisplayRelocator.clearStuckDockDragState()
+    }
+
+    var supportsSingleDisplayRelocation: Bool {
+        singleDisplayRelocator.hasReliableRelocation
+    }
+
+    var canRelocateOnSingleDisplay: Bool {
+        singleDisplayRelocator.canRelocate
     }
 
     func withSpaceLock<T>(_ body: () throws -> T) rethrows -> T {
@@ -30,43 +41,30 @@ final class WindowController {
 
     /// Reads the window's logical position and size directly via Accessibility (unaffected by Mission Control thumbnail scaling).
     func readAXWindowFrame(windowId: Int, pid: pid_t) -> WindowRect? {
-        guard AXIsProcessTrusted(), let axWindow = findAXWindow(windowId: windowId, pid: pid) else {
+        guard AXIsProcessTrusted(),
+              let axWindow = AXHelpers.windowElement(windowId: windowId, pid: pid),
+              let rect = AXHelpers.frame(of: axWindow) else {
             return nil
         }
-
-        var posRef: CFTypeRef?
-        var sizeRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(axWindow, kAXPositionAttribute as CFString, &posRef) == .success,
-              AXUIElementCopyAttributeValue(axWindow, kAXSizeAttribute as CFString, &sizeRef) == .success,
-              let posAX = posRef, let sizeAX = sizeRef else {
-            return nil
-        }
-
-        var origin = CGPoint.zero
-        var size = CGSize.zero
-        guard AXValueGetValue(posAX as! AXValue, .cgPoint, &origin),
-              AXValueGetValue(sizeAX as! AXValue, .cgSize, &size) else {
-            return nil
-        }
-
         return WindowRect(
-            x: Int(origin.x.rounded()),
-            y: Int(origin.y.rounded()),
-            width: Int(size.width.rounded()),
-            height: Int(size.height.rounded())
+            x: Int(rect.origin.x.rounded()),
+            y: Int(rect.origin.y.rounded()),
+            width: Int(rect.width.rounded()),
+            height: Int(rect.height.rounded())
         )
     }
 
     /// Reads Accessibility metadata for a window. Returns nil if inaccessible (e.g., off-Space window
     /// that an app only exposes while on screen, or missing Accessibility permission).
     func inspectAXWindow(windowId: Int, pid: pid_t) -> AXWindowMeta? {
-        guard AXIsProcessTrusted(), let axWindow = findAXWindow(windowId: windowId, pid: pid) else {
+        guard AXIsProcessTrusted(),
+              let axWindow = AXHelpers.windowElement(windowId: windowId, pid: pid) else {
             return nil
         }
 
-        let role = copyStringAttr(axWindow, kAXRoleAttribute) ?? ""
-        let subrole = copyStringAttr(axWindow, kAXSubroleAttribute) ?? ""
-        let title = copyStringAttr(axWindow, kAXTitleAttribute) ?? ""
+        let role = AXHelpers.stringAttribute(axWindow, kAXRoleAttribute) ?? ""
+        let subrole = AXHelpers.stringAttribute(axWindow, kAXSubroleAttribute) ?? ""
+        let title = AXHelpers.stringAttribute(axWindow, kAXTitleAttribute) ?? ""
 
         var sizeSettable: DarwinBoolean = false
         AXUIElementIsAttributeSettable(axWindow, kAXSizeAttribute as CFString, &sizeSettable)
@@ -74,13 +72,8 @@ final class WindowController {
         var posSettable: DarwinBoolean = false
         AXUIElementIsAttributeSettable(axWindow, kAXPositionAttribute as CFString, &posSettable)
 
-        var minRef: CFTypeRef?
-        let isMinimized = (AXUIElementCopyAttributeValue(axWindow, kAXMinimizedAttribute as CFString, &minRef) == .success)
-            && ((minRef as? Bool) == true)
-
-        var fsRef: CFTypeRef?
-        let isFullScreen = (AXUIElementCopyAttributeValue(axWindow, "AXFullScreen" as CFString, &fsRef) == .success)
-            && ((fsRef as? Bool) == true)
+        let isMinimized = AXHelpers.boolAttribute(axWindow, kAXMinimizedAttribute) ?? false
+        let isFullScreen = AXHelpers.boolAttribute(axWindow, "AXFullScreen") ?? false
 
         return AXWindowMeta(
             role: role,
@@ -157,7 +150,7 @@ final class WindowController {
 
     // MARK: - Space Switching (Adaptive to User's macOS Shortcuts)
 
-    /// Navigates the specified display to `targetIndex` (0-based across all Spaces: Desktop, Fullscreen, Split View),
+    /// Navigates `displayUUID` to `targetIndex` (0-based across all Spaces: Desktop, Fullscreen, Split View),
     /// using direct "Switch to Desktop N" shortcut if enabled for Desktop Spaces, otherwise stepping with Move Left/Right.
     /// Set `settleForLaunch: false` for fast interactive hotkey switching.
     @discardableResult
@@ -174,6 +167,7 @@ final class WindowController {
 
         let targetSpace = initialDisplay.spaces[targetIndex]
         let targetSpaceId = targetSpace.id
+
         // ⌥N switches skip refocusing when cursor and keyboard focus already sit on this display (the usual case
         // when flipping through one monitor's Spaces), so the Space shortcut goes out the moment ⌥N is pressed.
         if settleForLaunch || !displayHasInputFocus(initialDisplay) {
@@ -186,12 +180,10 @@ final class WindowController {
         }
 
         // Boots wait briefly for held modifier keys so synthetic Space shortcuts are not polluted by them.
-        // ⌥N switches don't: logs showed every shortcut posted with ⌥ still held landing fine, while the wait
-        // delayed the start of each ⌥-held switch by ~0.46s.
         if settleForLaunch {
             let modifierWaitMs = waitForConflictingModifiersRelease()
             if modifierWaitMs > 0 {
-                SpaceBootLogger.log("switchDisplay waited \(modifierWaitMs)ms for ⌥/⌘/⇧ to be released")
+                SpaceBootLogger.log("switchDisplay waited \(modifierWaitMs)ms for held modifiers to be released")
             }
         }
 
@@ -199,18 +191,18 @@ final class WindowController {
         let stepSettleMicros: useconds_t = settleForLaunch ? SpaceBootConfig.spaceAnimationSettleMicros : SpaceBootConfig.interactiveSettleMicros
         let pollMicros: useconds_t = settleForLaunch ? SpaceBootConfig.spaceSwitchPollMicros : SpaceBootConfig.interactivePollMicros
 
-        // Fast path: if the target is a Desktop Space and the user enabled "Switch to Desktop N", jump directly in 1 hop.
         if targetSpace.kind == .desktop,
-           let globalIdx = globalDesktopIndex(displayUUID: displayUUID, spaceId: targetSpaceId, in: allDisplays),
-           let directShortcut = hotKeys.directDesktopShortcut(globalIndex: globalIdx) {
-            SpaceBootLogger.log("switchDisplay \(initialDisplay.name) direct jump -> global Desktop \(globalIdx + 1) (id=\(targetSpaceId))")
-            let prevId = initialDisplay.currentSpaceId
-            postShortcut(directShortcut)
-            if waitForSpaceArrival(displayUUID: displayUUID, targetSpaceId: targetSpaceId, previousSpaceId: prevId, settleMicros: stepSettleMicros, pollMicros: pollMicros) {
-                SpaceBootLogger.log("switchDisplay direct jump arrived at \(initialDisplay.name) space[\(targetIndex)]")
-                return true
-            }
-            SpaceBootLogger.log("switchDisplay direct jump did not land on id=\(targetSpaceId); falling back to burst navigation")
+           tryDirectDesktopJump(
+            displayUUID: displayUUID,
+            targetSpaceId: targetSpaceId,
+            displays: allDisplays,
+            hotKeys: hotKeys,
+            allowTemporaryEnable: false,
+            settleMicros: stepSettleMicros,
+            pollMicros: pollMicros
+           ) {
+            SpaceBootLogger.log("switchDisplay direct jump arrived at \(initialDisplay.name) space[\(targetIndex)]")
+            return true
         }
 
         guard let leftShortcut = hotKeys.moveLeftShortcut(),
@@ -221,65 +213,29 @@ final class WindowController {
 
         SpaceBootLogger.log("switchDisplay \(initialDisplay.name) from space[\(initialDisplay.currentSpaceIndex ?? -1)] (id=\(initialDisplay.currentSpaceId)) -> space[\(targetIndex)] (id=\(targetSpaceId))")
 
-        // Burst path: when stepping multiple Spaces (e.g. Space 1 -> Space 3), fire the directional shortcuts
-        // rapidly (75ms apart) so WindowServer coalesces them into one continuous smooth slide.
-        if let startIdx = initialDisplay.currentSpaceIndex {
-            let delta = targetIndex - startIdx
-            let steps = abs(delta)
-            if steps > 1 {
-                let burstShortcut = delta > 0 ? rightShortcut : leftShortcut
-                let prevId = initialDisplay.currentSpaceId
-                for i in 0..<steps {
-                    if i > 0 { usleep(75_000) }
-                    postShortcut(burstShortcut)
-                }
-                if waitForSpaceArrival(displayUUID: displayUUID, targetSpaceId: targetSpaceId, previousSpaceId: prevId, settleMicros: stepSettleMicros, pollMicros: pollMicros) {
-                    SpaceBootLogger.log("switchDisplay burst arrived at \(initialDisplay.name) space[\(targetIndex)] in \(steps) coalesced step(s)")
-                    return true
-                }
-            }
+        if tryDirectionalBurst(
+            displayUUID: displayUUID,
+            targetSpaceId: targetSpaceId,
+            leftShortcut: leftShortcut,
+            rightShortcut: rightShortcut,
+            avoidNonDesktopIntervening: false,
+            settleMicros: stepSettleMicros,
+            pollMicros: pollMicros
+        ) {
+            SpaceBootLogger.log("switchDisplay burst arrived at \(initialDisplay.name) space[\(targetIndex)]")
+            return true
         }
 
-        let maxSteps = initialDisplay.spaces.count + 2
-        for step in 0..<maxSteps {
-            guard let live = inspector.listDisplays().first(where: { $0.uuid == displayUUID }) else {
-                return false
-            }
-            if live.currentSpaceId == targetSpaceId {
-                if settleForLaunch {
-                    usleep(SpaceBootConfig.spaceAnimationSettleMicros)
-                }
-                SpaceBootLogger.log("switchDisplay arrived at \(live.name) space[\(targetIndex)] after \(step) step(s)")
-                return true
-            }
-
-            if settleForLaunch || !displayHasInputFocus(live) {
-                focusDisplay(live)
-            }
-            guard let currentIdx = live.currentSpaceIndex else {
-                postShortcut(leftShortcut)
-                _ = waitForSpaceChange(displayUUID: displayUUID, previousSpaceId: live.currentSpaceId, settleMicros: stepSettleMicros, pollMicros: pollMicros)
-                continue
-            }
-
-            let shortcut = targetIndex > currentIdx ? rightShortcut : leftShortcut
-            let prevId = live.currentSpaceId
-            postShortcut(shortcut)
-
-            if !waitForSpaceChange(displayUUID: displayUUID, previousSpaceId: prevId, settleMicros: stepSettleMicros, pollMicros: pollMicros) {
-                SpaceBootLogger.log("switchDisplay step \(step) did not move \(live.name); retrying with desktop focus click")
-                clickSafePointOnDisplay(live)
-                usleep(120_000)
-                postShortcut(shortcut)
-                if !waitForSpaceChange(displayUUID: displayUUID, previousSpaceId: prevId, settleMicros: stepSettleMicros, pollMicros: pollMicros) {
-                    SpaceBootLogger.log("switchDisplay FAILED on \(live.name) (still id=\(prevId))")
-                    return false
-                }
-            }
-        }
-
-        return inspector.listDisplays()
-            .first(where: { $0.uuid == displayUUID })?.currentSpaceId == targetSpaceId
+        return stepToTargetSpace(
+            displayUUID: displayUUID,
+            targetSpaceId: targetSpaceId,
+            leftShortcut: leftShortcut,
+            rightShortcut: rightShortcut,
+            allowMouseRecovery: true,
+            settleForLaunch: settleForLaunch,
+            settleMicros: stepSettleMicros,
+            pollMicros: pollMicros
+        )
     }
 
     /// Switches `displayUUID` to the Space with ID `spaceId`, wherever macOS currently orders it.
@@ -319,16 +275,77 @@ final class WindowController {
         switchDisplay(key.displayUUID, toSpaceIndex: key.spaceIndex, settleForLaunch: false)
     }
 
+    /// Posts ONLY keyboard Space-switch shortcuts (no cursor warps, no focus clicks) while a Dock drag or
+    /// titlebar mouse-drag session is armed on `displayUUID`.
+    @discardableResult
+    func postSpaceSwitchWithoutMouse(displayUUID: String, targetSpaceId: Int) -> Bool {
+        spaceLock.lock()
+        defer { spaceLock.unlock() }
+
+        let allDisplays = inspector.listDisplays()
+        guard let initialDisplay = allDisplays.first(where: { $0.uuid == displayUUID }),
+              let targetSpace = initialDisplay.spaces.first(where: { $0.id == targetSpaceId }) else {
+            return false
+        }
+        if initialDisplay.currentSpaceId == targetSpaceId {
+            return true
+        }
+
+        let hotKeys = SymbolicHotKeys()
+        let settleMicros = SpaceBootConfig.spaceAnimationSettleMicros
+        let pollMicros = SpaceBootConfig.spaceSwitchPollMicros
+
+        if targetSpace.kind == .desktop,
+           tryDirectDesktopJump(
+            displayUUID: displayUUID,
+            targetSpaceId: targetSpaceId,
+            displays: allDisplays,
+            hotKeys: hotKeys,
+            allowTemporaryEnable: true,
+            settleMicros: settleMicros,
+            pollMicros: pollMicros
+           ) {
+            return true
+        }
+
+        guard let leftShortcut = hotKeys.moveLeftShortcut(),
+              let rightShortcut = hotKeys.moveRightShortcut() else {
+            return false
+        }
+
+        if tryDirectionalBurst(
+            displayUUID: displayUUID,
+            targetSpaceId: targetSpaceId,
+            leftShortcut: leftShortcut,
+            rightShortcut: rightShortcut,
+            avoidNonDesktopIntervening: true,
+            settleMicros: settleMicros,
+            pollMicros: pollMicros
+        ) {
+            return true
+        }
+
+        return stepToTargetSpace(
+            displayUUID: displayUUID,
+            targetSpaceId: targetSpaceId,
+            leftShortcut: leftShortcut,
+            rightShortcut: rightShortcut,
+            allowMouseRecovery: false,
+            settleForLaunch: true,
+            settleMicros: settleMicros,
+            pollMicros: pollMicros
+        )
+    }
+
     // MARK: - Cross-Space Relocation
 
     /// Puts a window on Space `targetSpaceId` of `targetDisplayUUID` at `frame`, wherever it currently is.
     /// Returns true once the window is on the target Space (frame drift is left to the caller's settle guard).
     ///
-    /// macOS has no public API to move a window between Spaces (minimize → switch → restore puts it back on its
-    /// original Space). But WindowServer reliably assigns a window that is moved onto another display to that
-    /// display's *current* Space, so:
-    /// - target on another display: show the target Space there, then move the window across;
-    /// - target on the same display: park the window on a helper display, switch its own display, move it back.
+    /// Relocation strategy:
+    /// - target on another display: show the target Space there, then move the window across via AX;
+    /// - target on the same display with a helper display available: bounce via the helper display's active Space;
+    /// - target on the same display with no helper display (single-monitor): delegate to `SingleDisplayRelocator`.
     @discardableResult
     func relocateWindow(windowId: Int, pid: pid_t, frame: WindowRect, targetDisplayUUID: String, targetSpaceId: Int) -> Bool {
         spaceLock.lock()
@@ -340,6 +357,15 @@ final class WindowController {
               let live = inspector.listAllUserWindows().first(where: { $0.windowId == windowId }) else {
             return false
         }
+
+        // Check target membership BEFORE picking `sourceSpaceId` so pinned ("All Desktops") windows
+        // that already belong to `targetSpaceId` don't get bounced unnecessarily.
+        if live.spaceIds.contains(targetSpaceId) {
+            guard ensureSpaceVisible(displayUUID: targetDisplayUUID, spaceId: targetSpaceId) else { return false }
+            setWindowFrameVerified(windowId: windowId, pid: pid, frame: frame, targetSpaceId: targetSpaceId)
+            return isWindow(windowId, onSpace: targetSpaceId)
+        }
+
         let displays = inspector.listDisplays()
         guard let source = displays.first(where: { d in live.spaceIds.contains(where: d.desktopSpaceIds.contains) }),
               let sourceSpaceId = live.spaceIds.first(where: source.desktopSpaceIds.contains) else {
@@ -347,19 +373,16 @@ final class WindowController {
             return false
         }
 
-        if sourceSpaceId == targetSpaceId {
-            guard ensureSpaceVisible(displayUUID: targetDisplayUUID, spaceId: targetSpaceId) else { return false }
-            setWindowFrameVerified(windowId: windowId, pid: pid, frame: frame, targetSpaceId: targetSpaceId)
-            return isWindow(windowId, onSpace: targetSpaceId)
-        }
-
         let sameDisplay = source.uuid == targetDisplayUUID
-        let helper = displays.first(where: {
-            $0.uuid != source.uuid && $0.cgFrame.width > 0 && $0.desktopSpaceIds.contains($0.currentSpaceId)
-        })
+        let helper = inspector.helperDisplay(for: source.uuid, in: displays)
         if sameDisplay && helper == nil {
-            SpaceBootLogger.log("Relocate wid=\(windowId) (\(live.appName)): no second display to bounce through; it stays on sp=\(sourceSpaceId)")
-            return false
+            return relocateOnSingleDisplay(
+                live: live,
+                frame: frame,
+                displayUUID: targetDisplayUUID,
+                sourceSpaceId: sourceSpaceId,
+                targetSpaceId: targetSpaceId
+            )
         }
 
         guard ensureSpaceVisible(displayUUID: source.uuid, spaceId: sourceSpaceId) else { return false }
@@ -378,13 +401,11 @@ final class WindowController {
             return false
         }
         guard ensureSpaceVisible(displayUUID: targetDisplayUUID, spaceId: targetSpaceId) else {
-            // Its own display did not switch, so moving it back returns it to where it was.
             putBack(windowId: windowId, pid: pid, frame: live.frame, spaceId: sourceSpaceId)
             return false
         }
         setWindowFrameVerified(windowId: windowId, pid: pid, frame: frame, targetSpaceId: targetSpaceId)
         if !isWindow(windowId, onSpace: targetSpaceId) {
-            // The app resisted the final move; anywhere on its own display (now showing the target Space) still lands it there.
             putBack(windowId: windowId, pid: pid, frame: live.frame, spaceId: targetSpaceId)
         }
         let ok = isWindow(windowId, onSpace: targetSpaceId)
@@ -392,30 +413,76 @@ final class WindowController {
         return ok
     }
 
+    /// Relocates a window across Spaces on a single display via `SingleDisplayRelocator` and applies `frame` when needed.
+    private func relocateOnSingleDisplay(
+        live: LiveWindowInfo,
+        frame: WindowRect,
+        displayUUID: String,
+        sourceSpaceId: Int,
+        targetSpaceId: Int
+    ) -> Bool {
+        let request = SingleDisplayRelocator.MoveRequest(
+            windowId: live.windowId,
+            pid: live.pid,
+            appId: live.appId,
+            appName: live.appName,
+            sourceSpaceId: sourceSpaceId,
+            targetSpaceId: targetSpaceId,
+            displayUUID: displayUUID
+        )
+        let outcome = singleDisplayRelocator.moveWindow(request, host: self)
+        guard outcome.moved else {
+            SpaceBootLogger.log("Relocate wid=\(live.windowId) (\(live.appName)) single-display sp=\(sourceSpaceId) -> sp=\(targetSpaceId): FAILED")
+            return false
+        }
+
+        // Always re-apply frame after titlebar micro-drag (to undo the +6px verification shift) or if the live
+        // frame couldn't be queried or drifted outside tolerance.
+        let updatedFrame = inspector.listAllUserWindows().first(where: { $0.windowId == live.windowId })?.frame
+        let needsFrameApply = outcome.tier == .titlebarDrag
+            || updatedFrame == nil
+            || !(updatedFrame?.isApproximatelyEqual(to: frame, tolerance: SpaceBootConfig.frameVerifyTolerancePx) ?? false)
+
+        if needsFrameApply, ensureSpaceVisible(displayUUID: displayUUID, spaceId: targetSpaceId) {
+            setWindowFrameVerified(windowId: live.windowId, pid: live.pid, frame: frame, targetSpaceId: targetSpaceId)
+        }
+
+        let ok = isWindow(live.windowId, onSpace: targetSpaceId)
+        let tierName = outcome.tier?.rawValue ?? "none"
+        SpaceBootLogger.log("Relocate wid=\(live.windowId) (\(live.appName)) sp=\(sourceSpaceId) -> sp=\(targetSpaceId) via single-display[\(tierName)]: \(ok ? "ok" : "FAILED")")
+        return ok
+    }
+
+    func waitForCleanModifiersBeforeDrag() {
+        _ = waitForConflictingModifiersRelease()
+    }
+
+    /// Reads the Quartz screen bounds of a window's minimize and fullscreen buttons (for titlebar fallback heuristics).
+    func trafficLightFrames(windowId: Int, pid: pid_t) -> (minimize: CGRect?, fullScreen: CGRect?) {
+        guard AXIsProcessTrusted(),
+              let axWindow = AXHelpers.windowElement(windowId: windowId, pid: pid) else {
+            return (nil, nil)
+        }
+        return (
+            minimize: AXHelpers.elementAttribute(axWindow, kAXMinimizeButtonAttribute).flatMap(AXHelpers.frame(of:)),
+            fullScreen: AXHelpers.elementAttribute(axWindow, kAXFullScreenButtonAttribute).flatMap(AXHelpers.frame(of:))
+        )
+    }
+
+    func restoreWindowFrameAfterAbortedDrag(windowId: Int, pid: pid_t, frame: WindowRect) {
+        _ = applyAXFrameOnce(windowId: windowId, pid: pid, frame: frame)
+    }
+
     /// True if both the cursor and the focused window are on `display`, so Space shortcuts already act on it.
     private func displayHasInputFocus(_ display: LiveDisplayInfo) -> Bool {
         guard let cursor = CGEvent(source: nil)?.location, display.cgFrame.contains(cursor) else { return false }
 
-        var appRef: CFTypeRef?
-        var windowRef: CFTypeRef?
-        var posRef: CFTypeRef?
-        var sizeRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(AXUIElementCreateSystemWide(), kAXFocusedApplicationAttribute as CFString, &appRef) == .success,
-              let app = appRef,
-              AXUIElementCopyAttributeValue(app as! AXUIElement, kAXFocusedWindowAttribute as CFString, &windowRef) == .success,
-              let window = windowRef,
-              AXUIElementCopyAttributeValue(window as! AXUIElement, kAXPositionAttribute as CFString, &posRef) == .success,
-              AXUIElementCopyAttributeValue(window as! AXUIElement, kAXSizeAttribute as CFString, &sizeRef) == .success,
-              let posValue = posRef, let sizeValue = sizeRef else {
+        guard let focusedApp = AXHelpers.elementAttribute(AXUIElementCreateSystemWide(), kAXFocusedApplicationAttribute),
+              let focusedWindow = AXHelpers.elementAttribute(focusedApp, kAXFocusedWindowAttribute),
+              let rect = AXHelpers.frame(of: focusedWindow) else {
             return false
         }
-        var origin = CGPoint.zero
-        var size = CGSize.zero
-        guard AXValueGetValue(posValue as! AXValue, .cgPoint, &origin),
-              AXValueGetValue(sizeValue as! AXValue, .cgSize, &size) else {
-            return false
-        }
-        return display.cgFrame.contains(CGPoint(x: origin.x + size.width / 2, y: origin.y + size.height / 2))
+        return display.cgFrame.contains(CGPoint(x: rect.midX, y: rect.midY))
     }
 
     /// Transfers active-display focus to `display` so Space navigation and new windows target it.
@@ -468,8 +535,6 @@ final class WindowController {
                     }
                     return true
                 }
-                // If the window is already on the target Space at the right origin and clamped identically across 2 tries
-                // (e.g., macOS Dock or app min/max size constraint), accept without burning remaining retries.
                 if spaceOk,
                    let prev = previousRect,
                    prev == live.frame,
@@ -501,7 +566,8 @@ final class WindowController {
     }
 
     func raiseWindow(windowId: Int, pid: pid_t) {
-        guard AXIsProcessTrusted(), let axWindow = findAXWindow(windowId: windowId, pid: pid) else {
+        guard AXIsProcessTrusted(),
+              let axWindow = AXHelpers.windowElement(windowId: windowId, pid: pid) else {
             return
         }
         AXUIElementSetAttributeValue(axWindow, kAXMainAttribute as CFString, kCFBooleanTrue)
@@ -547,7 +613,7 @@ final class WindowController {
         raiseWindow(windowId: windowId, pid: pid)
         usleep(140_000)
 
-        guard let axWindow = findAXWindow(windowId: windowId, pid: pid) else {
+        guard let axWindow = AXHelpers.windowElement(windowId: windowId, pid: pid) else {
             SpaceBootLogger.log("FullScreen: AXWindow not found for wid=\(windowId)")
             return nil
         }
@@ -562,7 +628,7 @@ final class WindowController {
         }
 
         // Tier 2: press the green fullscreen button.
-        if let fsButton = copyAXElementAttr(axWindow, kAXFullScreenButtonAttribute),
+        if let fsButton = AXHelpers.elementAttribute(axWindow, kAXFullScreenButtonAttribute),
            AXUIElementPerformAction(fsButton, kAXPressAction as CFString) == .success {
             if let sid = waitForFullScreenSpace(windowId: windowId, onDisplay: displayUUID, timeout: 2.5) {
                 usleep(450_000)
@@ -596,14 +662,14 @@ final class WindowController {
         raiseWindow(windowId: windowId, pid: pid)
         usleep(150_000)
 
-        guard let axWindow = findAXWindow(windowId: windowId, pid: pid) else { return false }
+        guard let axWindow = AXHelpers.windowElement(windowId: windowId, pid: pid) else { return false }
 
         if AXUIElementSetAttributeValue(axWindow, "AXFullScreen" as CFString, kCFBooleanFalse) == .success,
            waitForFullScreenExit(windowId: windowId, timeout: 3.5) {
             usleep(450_000)
             return true
         }
-        if let fsButton = copyAXElementAttr(axWindow, kAXFullScreenButtonAttribute),
+        if let fsButton = AXHelpers.elementAttribute(axWindow, kAXFullScreenButtonAttribute),
            AXUIElementPerformAction(fsButton, kAXPressAction as CFString) == .success,
            waitForFullScreenExit(windowId: windowId, timeout: 3.5) {
             usleep(450_000)
@@ -630,7 +696,6 @@ final class WindowController {
         defer { spaceLock.unlock() }
         guard AXIsProcessTrusted() else { return nil }
 
-        // Already paired in a Split View Space on the target display?
         if let existing = inspector.fullScreenSpace(hostingWindow: leftWindowId),
            existing.display.uuid == displayUUID,
            existing.space.kind == .split,
@@ -641,7 +706,6 @@ final class WindowController {
             return existing.space.id
         }
 
-        // Ensure neither window is locked inside a separate Fullscreen Space.
         if inspector.fullScreenSpace(hostingWindow: leftWindowId) != nil {
             guard exitFullScreen(windowId: leftWindowId, pid: leftPid) else { return nil }
         }
@@ -674,7 +738,6 @@ final class WindowController {
         guard ensureSpaceVisible(displayUUID: displayUUID, spaceId: stagingDesktopId) else { return nil }
         usleep(150_000)
 
-        // Raise right window first, then left window so both sit together on the visible Desktop with left focused.
         raiseWindow(windowId: rightWindowId, pid: rightPid)
         usleep(120_000)
         raiseWindow(windowId: leftWindowId, pid: leftPid)
@@ -685,7 +748,6 @@ final class WindowController {
             return nil
         }
 
-        // Wait for macOS to create the fullscreen tile space and show the Split View right-side picker.
         let pickerDeadline = Date().addingTimeInterval(SpaceBootConfig.splitPickerAppearTimeoutSeconds)
         var pickerSpace: (display: LiveDisplayInfo, space: LiveSpaceInfo)?
         while Date() < pickerDeadline {
@@ -711,7 +773,6 @@ final class WindowController {
             return nil
         }
 
-        // Let the picker thumbnail animation finish before locating & clicking the right-hand candidate.
         usleep(450_000)
         let leftRightEdgeX = picker.display.cgFrame.minX + Double(leftTile.tileRect.x + leftTile.tileRect.width)
 
@@ -754,7 +815,6 @@ final class WindowController {
             }
         }
 
-        // If still stuck in the Split View picker, press Escape so macOS exits picker cleanly.
         if let fs = inspector.fullScreenSpace(hostingWindow: leftWindowId),
            fs.space.kind == .fullscreen,
            let leftTile = fs.space.tiles.first(where: { $0.windowId == leftWindowId }),
@@ -840,6 +900,150 @@ final class WindowController {
         return false
     }
 
+    // MARK: - Shared Space Navigation Primitives
+
+    private func tryDirectDesktopJump(
+        displayUUID: String,
+        targetSpaceId: Int,
+        displays: [LiveDisplayInfo],
+        hotKeys: SymbolicHotKeys,
+        allowTemporaryEnable: Bool,
+        settleMicros: useconds_t,
+        pollMicros: useconds_t
+    ) -> Bool {
+        guard let globalIdx = globalDesktopIndex(displayUUID: displayUUID, spaceId: targetSpaceId, in: displays) else {
+            return false
+        }
+
+        let dispatched: Bool
+        if allowTemporaryEnable {
+            dispatched = hotKeys.dispatchDirectDesktopShortcut(globalIndex: globalIdx) { shortcut in
+                postShortcut(shortcut)
+            }
+        } else if let directShortcut = hotKeys.directDesktopShortcut(globalIndex: globalIdx) {
+            postShortcut(directShortcut)
+            dispatched = true
+        } else {
+            dispatched = false
+        }
+        guard dispatched else { return false }
+
+        if waitForSpaceArrival(
+            displayUUID: displayUUID,
+            targetSpaceId: targetSpaceId,
+            settleMicros: settleMicros,
+            pollMicros: pollMicros
+        ) {
+            return true
+        }
+        SpaceBootLogger.log("switchDisplay direct jump -> global Desktop \(globalIdx + 1) did not land on id=\(targetSpaceId); falling back")
+        return false
+    }
+
+    private func tryDirectionalBurst(
+        displayUUID: String,
+        targetSpaceId: Int,
+        leftShortcut: KeyShortcut,
+        rightShortcut: KeyShortcut,
+        avoidNonDesktopIntervening: Bool,
+        settleMicros: useconds_t,
+        pollMicros: useconds_t
+    ) -> Bool {
+        guard let live = inspector.listDisplays().first(where: { $0.uuid == displayUUID }),
+              let startIdx = live.currentSpaceIndex,
+              let targetIdx = live.spaces.firstIndex(where: { $0.id == targetSpaceId }) else {
+            return false
+        }
+        if live.currentSpaceId == targetSpaceId { return true }
+
+        let delta = targetIdx - startIdx
+        let steps = abs(delta)
+        guard steps > 1 else { return false }
+
+        // While dragging a window across Spaces, bursting rapidly across Fullscreen/Split Spaces can abort the drag;
+        // fall through to single-step navigation instead when any intermediate Space is non-Desktop.
+        if avoidNonDesktopIntervening {
+            let low = min(startIdx, targetIdx)
+            let high = max(startIdx, targetIdx)
+            let hasNonDesktopBetween = live.spaces[(low + 1)..<high].contains { $0.kind != .desktop }
+            if hasNonDesktopBetween {
+                return false
+            }
+        }
+
+        let burstShortcut = delta > 0 ? rightShortcut : leftShortcut
+        for i in 0..<steps {
+            if i > 0 { usleep(SpaceBootConfig.spaceSwitchBurstStepMicros) }
+            postShortcut(burstShortcut)
+        }
+        return waitForSpaceArrival(
+            displayUUID: displayUUID,
+            targetSpaceId: targetSpaceId,
+            settleMicros: settleMicros,
+            pollMicros: pollMicros
+        )
+    }
+
+    private func stepToTargetSpace(
+        displayUUID: String,
+        targetSpaceId: Int,
+        leftShortcut: KeyShortcut,
+        rightShortcut: KeyShortcut,
+        allowMouseRecovery: Bool,
+        settleForLaunch: Bool,
+        settleMicros: useconds_t,
+        pollMicros: useconds_t
+    ) -> Bool {
+        let initialCount = inspector.listDisplays().first(where: { $0.uuid == displayUUID })?.spaces.count ?? 1
+        let maxSteps = initialCount + SpaceBootConfig.spaceSwitchMaxStepMargin
+
+        for step in 0..<maxSteps {
+            guard let live = inspector.listDisplays().first(where: { $0.uuid == displayUUID }) else {
+                return false
+            }
+            if live.currentSpaceId == targetSpaceId {
+                if settleForLaunch {
+                    usleep(SpaceBootConfig.spaceAnimationSettleMicros)
+                }
+                SpaceBootLogger.log("switchDisplay arrived at \(live.name) sp=\(targetSpaceId) after \(step) step(s)")
+                return true
+            }
+
+            if allowMouseRecovery && (settleForLaunch || !displayHasInputFocus(live)) {
+                focusDisplay(live)
+            }
+
+            // Recompute target index on every step in case a Fullscreen Space was created/closed concurrently.
+            guard let liveTargetIdx = live.spaces.firstIndex(where: { $0.id == targetSpaceId }) else {
+                return false
+            }
+            guard let currentIdx = live.currentSpaceIndex else {
+                postShortcut(leftShortcut)
+                _ = waitForSpaceChange(displayUUID: displayUUID, previousSpaceId: live.currentSpaceId, settleMicros: settleMicros, pollMicros: pollMicros)
+                continue
+            }
+
+            let shortcut = liveTargetIdx > currentIdx ? rightShortcut : leftShortcut
+            let prevId = live.currentSpaceId
+            postShortcut(shortcut)
+
+            if !waitForSpaceChange(displayUUID: displayUUID, previousSpaceId: prevId, settleMicros: settleMicros, pollMicros: pollMicros) {
+                guard allowMouseRecovery else { return false }
+                SpaceBootLogger.log("switchDisplay step \(step) did not move \(live.name); retrying with desktop focus click")
+                clickSafePointOnDisplay(live)
+                usleep(120_000)
+                postShortcut(shortcut)
+                if !waitForSpaceChange(displayUUID: displayUUID, previousSpaceId: prevId, settleMicros: settleMicros, pollMicros: pollMicros) {
+                    SpaceBootLogger.log("switchDisplay FAILED on \(live.name) (still id=\(prevId))")
+                    return false
+                }
+            }
+        }
+
+        return inspector.listDisplays()
+            .first(where: { $0.uuid == displayUUID })?.currentSpaceId == targetSpaceId
+    }
+
     // MARK: - Private Helpers
 
     private func globalDesktopIndex(displayUUID: String, spaceId: Int, in displays: [LiveDisplayInfo]) -> Int? {
@@ -855,7 +1059,7 @@ final class WindowController {
     }
 
     private func applyAXFrameOnce(windowId: Int, pid: pid_t, frame: WindowRect, sizeFirst: Bool = false) -> Bool {
-        guard let axWindow = findAXWindow(windowId: windowId, pid: pid) else { return false }
+        guard let axWindow = AXHelpers.windowElement(windowId: windowId, pid: pid) else { return false }
 
         var origin = CGPoint(x: frame.x, y: frame.y)
         var size = CGSize(width: frame.width, height: frame.height)
@@ -867,8 +1071,6 @@ final class WindowController {
             return false
         }
 
-        // Default: move to the target display FIRST, then resize, then re-apply both to prevent cross-display clamping.
-        // `sizeFirst` shrinks before moving instead, for a big window heading to a smaller display.
         if sizeFirst {
             let s1 = AXUIElementSetAttributeValue(axWindow, kAXSizeAttribute as CFString, sizeVal1)
             let p1 = AXUIElementSetAttributeValue(axWindow, kAXPositionAttribute as CFString, posVal1)
@@ -881,40 +1083,6 @@ final class WindowController {
         let p2 = AXUIElementSetAttributeValue(axWindow, kAXPositionAttribute as CFString, posVal2)
         let s2 = AXUIElementSetAttributeValue(axWindow, kAXSizeAttribute as CFString, sizeVal2)
         return (p1 == .success || p2 == .success) && (s1 == .success || s2 == .success)
-    }
-
-    private func findAXWindow(windowId: Int, pid: pid_t) -> AXUIElement? {
-        let appElement = AXUIElementCreateApplication(pid)
-        var windowsRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsRef) == .success,
-              let axWindows = windowsRef as? [AXUIElement] else {
-            return nil
-        }
-
-        for axWin in axWindows {
-            var cgWid: CGWindowID = 0
-            if _AXUIElementGetWindow(axWin, &cgWid) == .success, Int(cgWid) == windowId {
-                return axWin
-            }
-        }
-        return nil
-    }
-
-    private func copyStringAttr(_ element: AXUIElement, _ attribute: String) -> String? {
-        var ref: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &ref) == .success else {
-            return nil
-        }
-        return ref as? String
-    }
-
-    private func copyAXElementAttr(_ element: AXUIElement, _ attribute: String) -> AXUIElement? {
-        var ref: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &ref) == .success,
-              let value = ref else {
-            return nil
-        }
-        return (value as! AXUIElement)
     }
 
     private func waitForFullScreenSpace(windowId: Int, onDisplay displayUUID: String, timeout: TimeInterval) -> Int? {
@@ -972,8 +1140,6 @@ final class WindowController {
     }
 
     private func triggerTileLeftFullScreen(windowId: Int, pid: pid_t) -> Bool {
-        // Tier 1: Search the app's AXMenuBar Window menu for macOS 14 ("Tile Window to Left of Screen")
-        // or macOS 15+ ("Window -> Full Screen Tile -> Left of Screen").
         let pressedMenuBar = pressMatchingMenuItem(pid: pid) { title, parentTitle in
             isFullScreenLeftTileMenuItem(title: title, parentTitle: parentTitle)
         }
@@ -981,27 +1147,19 @@ final class WindowController {
             return true
         }
 
-        // Tier 2: AXShowMenu on the window's green AXFullScreenButton.
-        guard let axWindow = findAXWindow(windowId: windowId, pid: pid),
-              let fsButton = copyAXElementAttr(axWindow, kAXFullScreenButtonAttribute) else {
-            return false
-        }
-        guard AXUIElementPerformAction(fsButton, kAXShowMenuAction as CFString) == .success else {
+        guard let axWindow = AXHelpers.windowElement(windowId: windowId, pid: pid),
+              let fsButton = AXHelpers.elementAttribute(axWindow, kAXFullScreenButtonAttribute),
+              AXUIElementPerformAction(fsButton, kAXShowMenuAction as CFString) == .success else {
             return false
         }
         usleep(250_000)
 
-        var childrenRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(fsButton, kAXChildrenAttribute as CFString, &childrenRef) == .success,
-           let menus = childrenRef as? [AXUIElement] {
-            for menu in menus {
-                if searchAndPressMenu(menu, parentTitle: "", predicate: isFullScreenLeftTileMenuItem) {
-                    return true
-                }
+        for menu in AXHelpers.children(of: fsButton) {
+            if searchAndPressMenu(menu, parentTitle: "", predicate: isFullScreenLeftTileMenuItem) {
+                return true
             }
         }
 
-        // Dismiss the green-button popup menu if nothing matched.
         postShortcut(KeyShortcut(keyCode: 53, flags: []))
         return false
     }
@@ -1024,7 +1182,6 @@ final class WindowController {
             return true
         }
 
-        // macOS 15+: Window -> Full Screen Tile -> Left of Screen (exclude Move & Resize -> Left).
         let isLeftOfScreen = [
             "left of screen",
             "屏幕左侧",
@@ -1051,25 +1208,13 @@ final class WindowController {
 
     private func pressMatchingMenuItem(pid: pid_t, predicate: (String, String) -> Bool) -> Bool {
         let appElement = AXUIElementCreateApplication(pid)
-        var mbRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(appElement, kAXMenuBarAttribute as CFString, &mbRef) == .success,
-              let menuBar = mbRef else {
+        guard let menuBar = AXHelpers.elementAttribute(appElement, kAXMenuBarAttribute) else {
             return false
         }
-        var topRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(menuBar as! AXUIElement, kAXChildrenAttribute as CFString, &topRef) == .success,
-              let topItems = topRef as? [AXUIElement] else {
-            return false
-        }
-
+        let topItems = AXHelpers.children(of: menuBar)
         for topItem in topItems.dropFirst(2) {
-            let topTitle = normalizeMenuTitle(copyStringAttr(topItem, kAXTitleAttribute) ?? "")
-            var subRef: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(topItem, kAXChildrenAttribute as CFString, &subRef) == .success,
-                  let subMenus = subRef as? [AXUIElement],
-                  let menu = subMenus.first else {
-                continue
-            }
+            let topTitle = normalizeMenuTitle(AXHelpers.stringAttribute(topItem, kAXTitleAttribute) ?? "")
+            guard let menu = AXHelpers.children(of: topItem).first else { continue }
             if searchAndPressMenu(menu, parentTitle: topTitle, predicate: predicate) {
                 return true
             }
@@ -1078,28 +1223,19 @@ final class WindowController {
     }
 
     private func searchAndPressMenu(_ menu: AXUIElement, parentTitle: String, predicate: (String, String) -> Bool) -> Bool {
-        var itemsRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(menu, kAXChildrenAttribute as CFString, &itemsRef) == .success,
-              let items = itemsRef as? [AXUIElement] else {
-            return false
-        }
-        for item in items {
-            let rawTitle = copyStringAttr(item, kAXTitleAttribute) ?? ""
+        for item in AXHelpers.children(of: menu) {
+            let rawTitle = AXHelpers.stringAttribute(item, kAXTitleAttribute) ?? ""
             let normalized = normalizeMenuTitle(rawTitle)
-            if !normalized.isEmpty && isAXElementEnabled(item) && predicate(normalized, parentTitle) {
+            if !normalized.isEmpty && AXHelpers.isEnabled(item) && predicate(normalized, parentTitle) {
                 let err = AXUIElementPerformAction(item, kAXPressAction as CFString)
                 SpaceBootLogger.log("Menu AXPress '\(rawTitle)' (parent='\(parentTitle)') -> err=\(err.rawValue)")
                 if err == .success {
                     return true
                 }
             }
-            var subRef: CFTypeRef?
-            if AXUIElementCopyAttributeValue(item, kAXChildrenAttribute as CFString, &subRef) == .success,
-               let subMenus = subRef as? [AXUIElement] {
-                for subMenu in subMenus {
-                    if searchAndPressMenu(subMenu, parentTitle: normalized.isEmpty ? parentTitle : normalized, predicate: predicate) {
-                        return true
-                    }
+            for subMenu in AXHelpers.children(of: item) {
+                if searchAndPressMenu(subMenu, parentTitle: normalized.isEmpty ? parentTitle : normalized, predicate: predicate) {
+                    return true
                 }
             }
         }
@@ -1112,14 +1248,6 @@ final class WindowController {
             .replacingOccurrences(of: "...", with: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
-    }
-
-    private func isAXElementEnabled(_ element: AXUIElement) -> Bool {
-        var ref: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, kAXEnabledAttribute as CFString, &ref) == .success else {
-            return true
-        }
-        return (ref as? Bool) ?? true
     }
 
     private func clickPoint(_ point: CGPoint) {
@@ -1173,7 +1301,6 @@ final class WindowController {
         }
     }
 
-    /// A frame fully inside `display` (shrunk if needed) so the parked window unambiguously belongs to it.
     private func parkingFrame(for frame: WindowRect, on display: LiveDisplayInfo) -> WindowRect {
         let inset = 60.0
         return WindowRect(
@@ -1188,15 +1315,12 @@ final class WindowController {
         inspector.spaceIds(forWindow: windowId).contains(spaceId)
     }
 
-    /// Moves a window to `frame` and confirms it joined `spaceId`, so a failed bounce never strands it on the helper display.
     private func putBack(windowId: Int, pid: pid_t, frame: WindowRect, spaceId: Int) {
         if !moveWindow(windowId, pid: pid, to: frame, joining: spaceId, sizeFirst: false) {
             SpaceBootLogger.log("Relocate: wid=\(windowId) could not be moved back onto sp=\(spaceId) (\(describeWindow(windowId)))")
         }
     }
 
-    /// Applies `frame` until the window shows up on `spaceId`. Some apps (commonly Chromium/Electron-based ones)
-    /// ignore the first cross-display move, so the frame is re-applied until it sticks.
     private func moveWindow(_ windowId: Int, pid: pid_t, to frame: WindowRect, joining spaceId: Int, sizeFirst: Bool) -> Bool {
         let deadline = Date().addingTimeInterval(SpaceBootConfig.relocationJoinTimeoutSeconds)
         var attempts = 0
@@ -1220,18 +1344,14 @@ final class WindowController {
         return "now \(frame) sp=\(inspector.spaceIds(forWindow: windowId))"
     }
 
-    /// Some apps (commonly Chromium/Electron-based ones) animate — and may drop — frame changes while
-    /// "AXEnhancedUserInterface" is on (some
-    /// accessibility tools turn it on), so, like other window managers, switch it off around a move. Returns the undo.
     private func disableEnhancedUserInterface(pid: pid_t) -> () -> Void {
         let app = AXUIElementCreateApplication(pid)
-        let attribute = "AXEnhancedUserInterface" as CFString
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(app, attribute, &value) == .success, (value as? Bool) == true else {
+        let attribute = "AXEnhancedUserInterface"
+        guard AXHelpers.boolAttribute(app, attribute) == true else {
             return {}
         }
-        AXUIElementSetAttributeValue(app, attribute, kCFBooleanFalse)
-        return { AXUIElementSetAttributeValue(app, attribute, kCFBooleanTrue) }
+        AXUIElementSetAttributeValue(app, attribute as CFString, kCFBooleanFalse)
+        return { AXUIElementSetAttributeValue(app, attribute as CFString, kCFBooleanTrue) }
     }
 
     private func waitForWindow(_ windowId: Int, toJoinSpace spaceId: Int, timeout: TimeInterval = SpaceBootConfig.relocationJoinTimeoutSeconds) -> Bool {
@@ -1260,16 +1380,18 @@ final class WindowController {
             CGRect(x: $0.frame.x, y: $0.frame.y, width: $0.frame.width, height: $0.frame.height)
         }
 
+        // Keep every fallback candidate below the menu bar (minY + 48) so we never click a menu bar item or notch.
+        let safeTopPoint = CGPoint(x: display.cgFrame.midX, y: display.cgFrame.minY + 48)
         let candidates: [CGPoint] = [
             display.cgCenter,
             CGPoint(x: display.cgFrame.minX + 40, y: display.cgFrame.maxY - 60),
             CGPoint(x: display.cgFrame.maxX - 40, y: display.cgFrame.maxY - 60),
-            CGPoint(x: display.cgFrame.midX, y: display.cgFrame.minY + 12)
+            safeTopPoint
         ]
 
         let targetPoint = candidates.first { pt in
             !rects.contains(where: { $0.contains(pt) })
-        } ?? CGPoint(x: display.cgFrame.midX, y: display.cgFrame.minY + 12)
+        } ?? safeTopPoint
 
         moveMouse(to: targetPoint)
         usleep(40_000)
@@ -1299,7 +1421,7 @@ final class WindowController {
 
     /// Returns how many milliseconds it waited (0 if no conflicting modifier was held).
     private func waitForConflictingModifiersRelease() -> Int {
-        let conflicting: CGEventFlags = [.maskAlternate, .maskCommand, .maskShift]
+        let conflicting: CGEventFlags = [.maskControl, .maskAlternate, .maskCommand, .maskShift]
         let start = Date()
         let deadline = start.addingTimeInterval(0.45)
         while Date() < deadline, !CGEventSource.flagsState(.hidSystemState).intersection(conflicting).isEmpty {
@@ -1311,7 +1433,6 @@ final class WindowController {
     private func waitForSpaceArrival(
         displayUUID: String,
         targetSpaceId: Int,
-        previousSpaceId: Int,
         settleMicros: useconds_t,
         pollMicros: useconds_t = SpaceBootConfig.spaceSwitchPollMicros
     ) -> Bool {

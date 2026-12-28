@@ -16,13 +16,37 @@ enum SpaceBootConfig {
     static let normalWindowLayer = 0
     static let desktopSpaceType = 0
     static let fullscreenSpaceType = 4
+    static let maxSpacesPerDisplay = 16
 
-    static let fullscreenTransitionTimeoutSeconds: TimeInterval = 4.0
     static let splitPickerAppearTimeoutSeconds: TimeInterval = 3.5
     static let splitRatioTolerance: Double = 0.025
 
+    // Single-display cross-Space relocation ladder (see SingleDisplayRelocator).
+    static let singleDisplayArrivalTimeoutSeconds: TimeInterval = 0.55
+    static let singleDisplayArrivalPollMicros: useconds_t = 25_000
+    static let processAssignClearSettleMicros: useconds_t = 50_000
+    static let dockDragArmSettleMicros: useconds_t = 60_000
+    static let dockDragPreReleaseSettleMicros: useconds_t = 60_000
+    static let dockDragReleaseSettleMicros: useconds_t = 80_000
+    static let titlebarMicroDragStepPx: Double = 3.0
+    static let titlebarDragVerifyMinDeltaPx = 2
+    static let titlebarReleaseSettleMicros: useconds_t = 80_000
+    static let bridgedConsecutiveFailureLimit = 2
+    static let dockDragConsecutiveFailureLimit = 3
+
+    // Automatic Mission Control Space provisioning (see SpaceProvisioner).
+    static let missionControlOpenTimeoutSeconds: TimeInterval = 2.5
+    static let missionControlOpenSettleMicros: useconds_t = 120_000
+    static let missionControlCloseTimeoutSeconds: TimeInterval = 1.5
+    static let missionControlAddSpaceTimeoutSeconds: TimeInterval = 1.8
+    static let missionControlPollMicros: useconds_t = 50_000
+    static let missionControlRetrySettleMicros: useconds_t = 400_000
+    static let missionControlCloseSettleMicros: useconds_t = 300_000
+
     static let spaceSwitchTimeoutSeconds: TimeInterval = 2.0
     static let spaceSwitchPollMicros: useconds_t = 80_000
+    static let spaceSwitchBurstStepMicros: useconds_t = 75_000
+    static let spaceSwitchMaxStepMargin = 2
     static let spaceAnimationSettleMicros: useconds_t = 400_000
     /// ⌥1–⌥9 switches hold their lock only this long after arrival (boots keep the longer settle).
     static let interactiveSettleMicros: useconds_t = 80_000
@@ -165,13 +189,16 @@ struct DisplayLayout: Codable {
     var activeSpaceIndex: Int
     var spaces: [SpaceLayout]
 
-    /// Number of Desktop Spaces actually required to host all recorded non-empty Desktop spaces on this display.
+    /// Number of non-empty Desktop Spaces recorded on this display (matches sequential Desktop allocation).
     var requiredDesktopSpaceCount: Int {
-        let nonEmptyDesktops = spaces.filter { $0.effectiveKind == .desktop && !$0.windows.isEmpty }
-        if spaces.allSatisfy({ $0.effectiveKind == .desktop }) {
-            return nonEmptyDesktops.map { $0.spaceIndex + 1 }.max() ?? 0
-        }
-        return nonEmptyDesktops.count
+        spaces.filter { $0.effectiveKind == .desktop && !$0.windows.isEmpty }.count
+    }
+
+    /// Minimum live Desktop Spaces needed to restore this display (at least 1 when any Fullscreen/Split Space
+    /// exists so windows have a Desktop staging Space).
+    var effectiveRequiredDesktopSpaceCount: Int {
+        let hasAnyNonEmpty = spaces.contains { !$0.windows.isEmpty }
+        return hasAnyNonEmpty ? max(1, requiredDesktopSpaceCount) : requiredDesktopSpaceCount
     }
 
     /// Total non-empty Spaces recorded on this display (Desktop + Fullscreen + Split).
@@ -255,6 +282,7 @@ struct LiveDisplayInfo {
     var currentSpace: LiveSpaceInfo? { spaces.first { $0.id == currentSpaceId } }
     var currentSpaceIndex: Int? { spaces.firstIndex { $0.id == currentSpaceId } }
     var currentDesktopIndex: Int? { desktopSpaceIds.firstIndex(of: currentSpaceId) }
+    var canActAsHelperDisplay: Bool { cgFrame.width > 0 && desktopSpaceIds.contains(currentSpaceId) }
 
     var cgCenter: CGPoint {
         CGPoint(x: cgFrame.midX, y: cgFrame.midY)

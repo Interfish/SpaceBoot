@@ -5,51 +5,68 @@ import Foundation
 /// Read-only queries against macOS SkyLight + CoreGraphics to inspect all displays,
 /// native Spaces, and genuinely open windows across every Space without switching.
 final class SpaceInspector {
-    private typealias MainConnFn = @convention(c) () -> UInt32
-    private typealias CopyManagedDisplaySpacesFn = @convention(c) (UInt32) -> CFArray
-    private typealias CopySpacesForWindowsFn = @convention(c) (UInt32, UInt32, CFArray) -> CFArray
+    private static let allSpacesMask: UInt32 = 0x7
+    private static let mainDisplayIdentifier = "Main"
+    private static let maxActiveDisplays: UInt32 = 32
+    private static let screenNumberKey = NSDeviceDescriptionKey("NSScreenNumber")
+
+    // SkyLight Copy* functions follow the CoreFoundation Create/Copy rule (+1 retained, nullable).
+    // Declaring `Unmanaged<CFArray>?` prevents Swift from over-retaining and leaking every polled array.
+    private typealias CopyManagedDisplaySpacesFn = @convention(c) (UInt32) -> Unmanaged<CFArray>?
+    private typealias CopySpacesForWindowsFn = @convention(c) (UInt32, UInt32, CFArray) -> Unmanaged<CFArray>?
     private typealias CopyWindowsWithOptionsAndTagsFn = @convention(c) (
         UInt32, UInt32, CFArray, UInt32, UnsafeMutablePointer<UInt64>, UnsafeMutablePointer<UInt64>
-    ) -> CFArray
+    ) -> Unmanaged<CFArray>?
 
     private let connectionId: UInt32
     private let copyManagedDisplaySpaces: CopyManagedDisplaySpacesFn?
     private let copySpacesForWindows: CopySpacesForWindowsFn?
     private let copyWindowsWithOptionsAndTags: CopyWindowsWithOptionsAndTagsFn?
 
-    init() {
-        let skyLightPath = "/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight"
-        guard let handle = dlopen(skyLightPath, RTLD_NOW),
-              let mainSym = dlsym(handle, "SLSMainConnectionID"),
-              let managedSym = dlsym(handle, "SLSCopyManagedDisplaySpaces"),
-              let winSpacesSym = dlsym(handle, "SLSCopySpacesForWindows") else {
-            self.connectionId = 0
-            self.copyManagedDisplaySpaces = nil
-            self.copySpacesForWindows = nil
-            self.copyWindowsWithOptionsAndTags = nil
-            return
-        }
+    private let nameCacheLock = NSLock()
+    private var displayNamesByID: [CGDirectDisplayID: String] = [:]
+    private var screenObserver: NSObjectProtocol?
 
-        let mainConn = unsafeBitCast(mainSym, to: MainConnFn.self)
-        self.connectionId = mainConn()
-        self.copyManagedDisplaySpaces = unsafeBitCast(managedSym, to: CopyManagedDisplaySpacesFn.self)
-        self.copySpacesForWindows = unsafeBitCast(winSpacesSym, to: CopySpacesForWindowsFn.self)
-        if let optsSym = dlsym(handle, "SLSCopyWindowsWithOptionsAndTags") {
-            self.copyWindowsWithOptionsAndTags = unsafeBitCast(optsSym, to: CopyWindowsWithOptionsAndTagsFn.self)
-        } else {
-            self.copyWindowsWithOptionsAndTags = nil
+    init() {
+        self.connectionId = PrivateFrameworks.mainConnectionId
+        self.copyManagedDisplaySpaces = PrivateFrameworks.skyLightSymbol(
+            "SLSCopyManagedDisplaySpaces", as: CopyManagedDisplaySpacesFn.self
+        )
+        self.copySpacesForWindows = PrivateFrameworks.skyLightSymbol(
+            "SLSCopySpacesForWindows", as: CopySpacesForWindowsFn.self
+        )
+        self.copyWindowsWithOptionsAndTags = PrivateFrameworks.skyLightSymbol(
+            "SLSCopyWindowsWithOptionsAndTags", as: CopyWindowsWithOptionsAndTagsFn.self
+        )
+        refreshDisplayNameCache()
+        screenObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.refreshDisplayNameCache()
+        }
+    }
+
+    deinit {
+        if let screenObserver {
+            NotificationCenter.default.removeObserver(screenObserver)
         }
     }
 
     var isAvailable: Bool {
-        copyManagedDisplaySpaces != nil && copySpacesForWindows != nil
+        connectionId != 0 && copyManagedDisplaySpaces != nil && copySpacesForWindows != nil
     }
 
     /// Returns all currently connected displays with their exact native Spaces (Desktop, Fullscreen, Split View)
     /// in Mission Control left-to-right order.
     func listDisplays() -> [LiveDisplayInfo] {
-        guard let copyManaged = copyManagedDisplaySpaces else { return [] }
-        let rawDisplays = copyManaged(connectionId) as? [[String: Any]] ?? []
+        guard isAvailable,
+              let copyManaged = copyManagedDisplaySpaces,
+              let rawArray = copyManaged(connectionId)?.takeRetainedValue() else {
+            return []
+        }
+        let rawDisplays = rawArray as? [[String: Any]] ?? []
         let screenMap = buildScreenMap()
 
         var results: [LiveDisplayInfo] = []
@@ -84,14 +101,14 @@ final class SpaceInspector {
     /// Returns all genuinely open (non-closed, non-minimized, non-hidden) user app windows
     /// across all Desktop Spaces, ordered front-to-back.
     func listAllUserWindows() -> [LiveWindowInfo] {
-        guard let copyWinSpaces = copySpacesForWindows else { return [] }
+        guard isAvailable else { return [] }
         let options: CGWindowListOption = [.optionAll, .excludeDesktopElements]
         guard let rawList = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
             return []
         }
 
         let displays = listDisplays()
-        let activeSpaceIds = Set(displays.map { $0.currentSpaceId })
+        let activeSpaceIds = Set(displays.map(\.currentSpaceId))
         let openSpaceLookup = buildOpenWindowSpaceMap(displays: displays)
         let tileSpaceMap = buildTileWindowSpaceMap(displays: displays)
         let pidInfo = buildPidAppInfoMap()
@@ -128,7 +145,7 @@ final class SpaceInspector {
             } else if let tileSpaces = tileSpaceMap[wid], !tileSpaces.isEmpty {
                 spaceIds = tileSpaces
             } else {
-                let fallbackSpaces = copyWinSpaces(connectionId, 0x7, [wid] as CFArray) as? [Int] ?? []
+                let fallbackSpaces = self.spaceIds(forWindow: wid)
                 guard !fallbackSpaces.isEmpty else { continue }
                 spaceIds = fallbackSpaces
             }
@@ -157,16 +174,109 @@ final class SpaceInspector {
 
     /// Space IDs hosting `windowId`; empty once the window is closed (minimized windows keep their Space).
     func spaceIds(forWindow windowId: Int) -> [Int] {
-        guard let copyWinSpaces = copySpacesForWindows else { return [] }
-        return copyWinSpaces(connectionId, 0x7, [windowId] as CFArray) as? [Int] ?? []
+        guard isAvailable,
+              let copyWinSpaces = copySpacesForWindows,
+              let rawArray = copyWinSpaces(connectionId, Self.allSpacesMask, [windowId] as CFArray)?.takeRetainedValue() else {
+            return []
+        }
+        return rawArray as? [Int] ?? []
     }
 
-    /// Finds the active display matching a saved display layout (UUID first, then name fallback).
+    /// Returns ALL Space-bound user/panel windows owned by `pid` (including minimized, hidden, compact, and
+    /// floating-panel windows below status-bar overlay layers). Used before process-wide Space assignment so
+    /// sibling panels or minimized windows are never moved unexpectedly.
+    func allSpaceBoundWindowIds(forPid pid: pid_t) -> [Int] {
+        guard isAvailable else { return [] }
+        let options: CGWindowListOption = [.optionAll, .excludeDesktopElements]
+        guard let rawList = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
+            return []
+        }
+
+        let maxUserWindowLayer = Int(CGWindowLevelForKey(.statusWindow))
+        var result: [Int] = []
+        for entry in rawList {
+            guard (entry[kCGWindowOwnerPID as String] as? Int) == Int(pid),
+                  let layer = entry[kCGWindowLayer as String] as? Int,
+                  layer >= SpaceBootConfig.normalWindowLayer,
+                  layer < maxUserWindowLayer,
+                  let wid = entry[kCGWindowNumber as String] as? Int else { continue }
+            let bounds = entry[kCGWindowBounds as String] as? [String: Any] ?? [:]
+            let width = bounds["Width"] as? Double ?? 0
+            let height = bounds["Height"] as? Double ?? 0
+            guard width > 0 && height > 0 else { continue }
+            if !spaceIds(forWindow: wid).isEmpty {
+                result.append(wid)
+            }
+        }
+        return result
+    }
+
+    /// Resolves a display's persistent UUID (or `"Main"` when separate Spaces are off) to its live `CGDirectDisplayID`.
+    func displayID(forUUID uuid: String) -> CGDirectDisplayID? {
+        if uuid == Self.mainDisplayIdentifier {
+            return CGMainDisplayID()
+        }
+        for id in activeCGDisplayIDs() {
+            if uuidString(for: id) == uuid {
+                return id
+            }
+        }
+        return nil
+    }
+
+    /// Finds the active display matching a single saved display layout (UUID first, then name fallback).
     func matchLiveDisplay(for saved: DisplayLayout, in liveDisplays: [LiveDisplayInfo]) -> LiveDisplayInfo? {
         if let exact = liveDisplays.first(where: { $0.uuid == saved.displayUUID }) {
             return exact
         }
+        if liveDisplays.count == 1 && liveDisplays[0].uuid == Self.mainDisplayIdentifier {
+            return liveDisplays[0]
+        }
         return liveDisplays.first(where: { $0.name == saved.displayName })
+    }
+
+    /// Matches an entire profile's saved displays against `liveDisplays` in two passes (exact UUID first,
+    /// then name fallback excluding already-claimed live UUIDs) so two identical-model monitors never collide.
+    func matchLiveDisplays(
+        for savedDisplays: [DisplayLayout],
+        in liveDisplays: [LiveDisplayInfo]
+    ) -> (matched: [(saved: DisplayLayout, live: LiveDisplayInfo)], missingNames: [String]) {
+        var assigned: [Int: LiveDisplayInfo] = [:]
+        var usedLiveUUIDs: Set<String> = []
+
+        // Pass 1: exact UUID match.
+        for (idx, saved) in savedDisplays.enumerated() {
+            if let exact = liveDisplays.first(where: { $0.uuid == saved.displayUUID && !usedLiveUUIDs.contains($0.uuid) }) {
+                assigned[idx] = exact
+                usedLiveUUIDs.insert(exact.uuid)
+            }
+        }
+
+        // Pass 2: display name fallback (or single `"Main"` entry when Displays have separate Spaces is off).
+        for (idx, saved) in savedDisplays.enumerated() where assigned[idx] == nil {
+            if let byName = liveDisplays.first(where: { $0.name == saved.displayName && !usedLiveUUIDs.contains($0.uuid) }) {
+                assigned[idx] = byName
+                usedLiveUUIDs.insert(byName.uuid)
+            } else if liveDisplays.count == 1 && liveDisplays[0].uuid == Self.mainDisplayIdentifier {
+                assigned[idx] = liveDisplays[0]
+            }
+        }
+
+        var pairs: [(saved: DisplayLayout, live: LiveDisplayInfo)] = []
+        var missing: [String] = []
+        for (idx, saved) in savedDisplays.enumerated() {
+            if let live = assigned[idx] {
+                pairs.append((saved, live))
+            } else {
+                missing.append(saved.displayName)
+            }
+        }
+        return (pairs, missing)
+    }
+
+    /// Returns another connected display showing a Desktop Space that can serve as a cross-display bounce helper.
+    func helperDisplay(for displayUUID: String, in displays: [LiveDisplayInfo]) -> LiveDisplayInfo? {
+        displays.first { $0.uuid != displayUUID && $0.canActAsHelperDisplay }
     }
 
     /// Returns the live Fullscreen or Split View Space currently hosting `windowId`, if any.
@@ -180,6 +290,16 @@ final class SpaceInspector {
             }
         }
         return nil
+    }
+
+    /// Returns whether `pid` owns any window currently hosted in a native Fullscreen or Split View Space.
+    func hasFullScreenWindow(forPid pid: pid_t, in displays: [LiveDisplayInfo]? = nil) -> Bool {
+        let list = displays ?? listDisplays()
+        return list.contains { display in
+            display.spaces.contains { space in
+                space.kind != .desktop && space.tiles.contains(where: { $0.pid == pid })
+            }
+        }
     }
 
     /// Returns the live on-screen bounds for `windowId` (e.g., its picker thumbnail during Split View selection).
@@ -321,7 +441,7 @@ final class SpaceInspector {
                 var setTags: UInt64 = 0
                 var clearTags: UInt64 = 0
                 // options = 0x0 excludes minimized, hidden, and closed background windows on that Desktop Space.
-                let rawIds = copyWithOpts(connectionId, 0, [space.id] as CFArray, 0x0, &setTags, &clearTags) as? [Int] ?? []
+                let rawIds = (copyWithOpts(connectionId, 0, [space.id] as CFArray, 0x0, &setTags, &clearTags)?.takeRetainedValue() as? [Int]) ?? []
                 for wid in rawIds {
                     map[wid, default: []].append(space.id)
                 }
@@ -330,25 +450,64 @@ final class SpaceInspector {
         return map
     }
 
+    /// Thread-safe display geometry map backed by CoreGraphics (`CGGetActiveDisplayList` + `CGDisplayBounds`),
+    /// combined with main-thread-cached localized names and `"Main"` resolution when separate Spaces are off.
     private func buildScreenMap() -> [String: (name: String, cgFrame: CGRect)] {
-        let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
-        var map: [String: (String, CGRect)] = [:]
+        nameCacheLock.lock()
+        let cachedNames = displayNamesByID
+        nameCacheLock.unlock()
 
-        for screen in NSScreen.screens {
-            guard let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID,
-                  let cfUUID = CGDisplayCreateUUIDFromDisplayID(num)?.takeRetainedValue() else { continue }
-            let uuidString = CFUUIDCreateString(nil, cfUUID) as String
-            let appKitFrame = screen.frame
-            let cgY = primaryHeight - (appKitFrame.origin.y + appKitFrame.size.height)
-            let cgFrame = CGRect(
-                x: appKitFrame.origin.x,
-                y: cgY,
-                width: appKitFrame.size.width,
-                height: appKitFrame.size.height
-            )
-            map[uuidString] = (screen.localizedName, cgFrame)
+        var map: [String: (String, CGRect)] = [:]
+        let mainId = CGMainDisplayID()
+
+        for displayId in activeCGDisplayIDs() {
+            let bounds = CGDisplayBounds(displayId)
+            let uuid = uuidString(for: displayId)
+            let name = cachedNames[displayId] ?? uuid ?? "Display \(displayId)"
+            if let uuid {
+                map[uuid] = (name, bounds)
+            }
+            if displayId == mainId {
+                map[Self.mainDisplayIdentifier] = (name, bounds)
+            }
         }
         return map
+    }
+
+    private func activeCGDisplayIDs() -> [CGDirectDisplayID] {
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(Self.maxActiveDisplays))
+        var count: UInt32 = 0
+        guard CGGetActiveDisplayList(Self.maxActiveDisplays, &ids, &count) == .success else {
+            return []
+        }
+        return Array(ids.prefix(Int(count)))
+    }
+
+    private func uuidString(for displayId: CGDirectDisplayID) -> String? {
+        guard let cfUUID = CGDisplayCreateUUIDFromDisplayID(displayId)?.takeRetainedValue() else {
+            return nil
+        }
+        return CFUUIDCreateString(nil, cfUUID) as String
+    }
+
+    private func refreshDisplayNameCache() {
+        let populate: () -> Void = { [weak self] in
+            guard let self else { return }
+            var names: [CGDirectDisplayID: String] = [:]
+            for screen in NSScreen.screens {
+                if let displayId = screen.deviceDescription[Self.screenNumberKey] as? CGDirectDisplayID {
+                    names[displayId] = screen.localizedName
+                }
+            }
+            self.nameCacheLock.lock()
+            self.displayNamesByID = names
+            self.nameCacheLock.unlock()
+        }
+        if Thread.isMainThread {
+            populate()
+        } else {
+            DispatchQueue.main.async(execute: populate)
+        }
     }
 
     private func buildPidAppInfoMap() -> [pid_t: (bundleId: String, isHidden: Bool)] {

@@ -180,28 +180,22 @@ final class AppLauncher {
         guard AXIsProcessTrusted() else { return false }
 
         let appElement = AXUIElementCreateApplication(pid)
-        var menuBarRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(appElement, kAXMenuBarAttribute as CFString, &menuBarRef) == .success,
-              let menuBar = menuBarRef else {
+        guard let menuBarElement = AXHelpers.elementAttribute(appElement, kAXMenuBarAttribute) else {
             SpaceBootLogger.log("AppLauncher: AXMenuBar unavailable for \(appName) (pid=\(pid))")
             return false
         }
 
-        let menuBarElement = menuBar as! AXUIElement
-        var barItemsRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(menuBarElement, kAXChildrenAttribute as CFString, &barItemsRef) == .success,
-              let topBarItems = barItemsRef as? [AXUIElement] else {
-            return false
-        }
+        let topBarItems = AXHelpers.children(of: menuBarElement)
+        guard !topBarItems.isEmpty else { return false }
 
         // Collect all enabled top-level menu items (skipping Apple menu at index 0 and App menu at index 1).
         var menuItems: [(element: AXUIElement, title: String, cmdChar: String)] = []
         for topItem in topBarItems.dropFirst(2) {
             for item in directMenuItems(of: topItem) {
-                guard isAXElementEnabled(item) else { continue }
-                let title = copyAXString(item, kAXTitleAttribute) ?? ""
+                guard AXHelpers.isEnabled(item) else { continue }
+                let title = AXHelpers.stringAttribute(item, kAXTitleAttribute) ?? ""
                 guard !title.isEmpty else { continue }
-                let cmdChar = copyAXString(item, kAXMenuItemCmdCharAttribute) ?? ""
+                let cmdChar = AXHelpers.stringAttribute(item, kAXMenuItemCmdCharAttribute) ?? ""
                 menuItems.append((item, title, cmdChar))
             }
         }
@@ -217,7 +211,7 @@ final class AppLauncher {
             return isNewKindOfWindow(normalized) && !containsExcludedKeyword(normalized)
         }) {
             let targetElement = resolveLeafMenuItem(exact.element)
-            let targetTitle = copyAXString(targetElement, kAXTitleAttribute) ?? exact.title
+            let targetTitle = AXHelpers.stringAttribute(targetElement, kAXTitleAttribute) ?? exact.title
             let err = AXUIElementPerformAction(targetElement, kAXPressAction as CFString)
             SpaceBootLogger.log("AppLauncher: AXPress menu '\(targetTitle)' on \(appName) -> err=\(err.rawValue)")
             return err == .success
@@ -239,30 +233,21 @@ final class AppLauncher {
     }
 
     private func directMenuItems(of menuBarItem: AXUIElement) -> [AXUIElement] {
-        var childrenRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(menuBarItem, kAXChildrenAttribute as CFString, &childrenRef) == .success,
-              let children = childrenRef as? [AXUIElement],
-              let submenu = children.first else {
+        guard let submenu = AXHelpers.children(of: menuBarItem).first else {
             return []
         }
-
-        var itemsRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(submenu, kAXChildrenAttribute as CFString, &itemsRef) == .success,
-              let items = itemsRef as? [AXUIElement] else {
-            return []
-        }
-        return items
+        return AXHelpers.children(of: submenu)
     }
 
     /// If a "New Window" menu item opens a submenu (for example, a list of profiles to open the window with),
     /// resolves the submenu's Cmd+N item or first enabled leaf item so AXPress actually opens a window.
     private func resolveLeafMenuItem(_ item: AXUIElement) -> AXUIElement {
         let subItems = directMenuItems(of: item).filter {
-            isAXElementEnabled($0) && !(copyAXString($0, kAXTitleAttribute) ?? "").isEmpty
+            AXHelpers.isEnabled($0) && !(AXHelpers.stringAttribute($0, kAXTitleAttribute) ?? "").isEmpty
         }
         guard !subItems.isEmpty else { return item }
         let cmdN = subItems.first {
-            (copyAXString($0, kAXMenuItemCmdCharAttribute) ?? "").caseInsensitiveCompare("N") == .orderedSame
+            (AXHelpers.stringAttribute($0, kAXMenuItemCmdCharAttribute) ?? "").caseInsensitiveCompare("N") == .orderedSame
         }
         return resolveLeafMenuItem(cmdN ?? subItems[0])
     }
@@ -283,20 +268,6 @@ final class AppLauncher {
 
     private func containsExcludedKeyword(_ normalizedTitle: String) -> Bool {
         Self.excludedMenuKeywords.contains { normalizedTitle.contains($0) }
-    }
-
-    private func copyAXString(_ element: AXUIElement, _ attr: String) -> String? {
-        var ref: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, attr as CFString, &ref) == .success else { return nil }
-        return ref as? String
-    }
-
-    private func isAXElementEnabled(_ element: AXUIElement) -> Bool {
-        var ref: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, kAXEnabledAttribute as CFString, &ref) == .success else {
-            return true
-        }
-        return (ref as? Bool) ?? true
     }
 
     // MARK: - User Login Shell Command Launcher

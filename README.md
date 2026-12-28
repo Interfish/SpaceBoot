@@ -27,7 +27,7 @@ macOS native Spaces work well day to day, but rebooting, switching monitor setup
 **SpaceBoot** is a pure-Swift menu bar app that works directly with **native macOS Spaces**:
 
 - **Zero-Switch Layout Recording** — Snapshots all connected displays, their non-empty Desktop, native Fullscreen, and Split View Spaces (including vertical split divider ratios), and every open window's frame and z-order without switching away from your current Space.
-- **Event-Driven Workspace Boot** — Cold-launches missing apps in parallel up front, relocates windows onto their target Spaces across displays, restores native Fullscreen and Split View pairings with their split ratios, and returns control quickly while continuing to watch slow or login-gated apps in the background.
+- **Event-Driven Workspace Boot (Multi-Display & Single-Display)** — Automatically provisions missing Desktop Spaces via Mission Control Accessibility, cold-launches missing apps in parallel up front, relocates windows onto their target Spaces on both multi-display and single-display setups, restores native Fullscreen and Split View pairings with their split ratios, and returns control quickly while continuing to watch slow or login-gated apps in the background.
 - **Post-Boot Settle Guard** — Detects apps (such as Electron/Chromium windows) that recenter or swap startup/splash windows after launch, keeping them anchored to their recorded frames and Spaces.
 - **Generic, Zero-Hardcoding Launching** — Uses standard LaunchServices for cold launches, inspects `AXMenuBar` to trigger localized *New Window* menu items for warm multi-window launches, and supports custom login-shell commands in profile JSON.
 - **Customizable Runtime Global Hotkeys** — Fast `⌥1`–`⌥9` Space switching across displays (with coalesced burst stepping) and `⌥⇧B` to boot the profile matching your currently connected displays. Per-profile hotkey ordering is editable via drag-and-drop and leaves zero permanent entries in System Settings.
@@ -93,7 +93,7 @@ make run
 
 | Action | Description |
 | --- | --- |
-| **Spaces (Hotkey Order)** | Lists live Desktop Spaces in your active `⌥1`–`⌥9` order; click any Space to jump directly. |
+| **Spaces (Hotkey Order)** | Lists live Spaces (Desktop, Fullscreen, and Split View) in your active `⌥1`–`⌥9` order; click any Space to jump directly. |
 | **New Profile & Record…** | Captures all connected displays, non-empty Spaces (Desktop, Fullscreen, Split View), and open windows into a named JSON profile. |
 | **Boot Profile (Launch & Arrange)** | Launches missing apps/windows and places every window on its recorded Space and frame. |
 | **Restore Open Windows Only** | Repositions currently open windows without launching closed apps. |
@@ -150,7 +150,7 @@ Supported `launch.kind` values:
 SpaceBoot listens for `DistributedNotificationCenter` notifications named `com.spaceboot.command` so you can trigger actions from scripts, Raycast, Alfred, or Hammerspoon:
 
 ```bash
-# Supported payloads: "boot:<profile>", "restore:<profile>", "record:<profile>", "switch:<1-9>", "inspect"
+# Supported payloads: "boot:<profile>", "restore:<profile>", "record:<profile>", "switch:<1-based-slot>", "inspect"
 swift -e '
 import Foundation
 DistributedNotificationCenter.default().post(
@@ -209,15 +209,20 @@ git push origin v0.1.0
 
 | File | Responsibility |
 | --- | --- |
-| `Sources/AppDelegate.swift` | Menu bar UI, global hotkey dispatch, IPC handler, profile action orchestration |
-| `Sources/BootSession.swift` | Event-driven boot pipeline: staggered cold launch, cross-Space placement, background watcher, settle guard |
-| `Sources/ProfileManager.swift` | Profile persistence, zero-switch multi-Space recording, pre-boot display/Space validation |
+| `Sources/main.swift` | Application entry point (`NSApplication.shared` + `AppDelegate`) |
+| `Sources/AppDelegate.swift` | Menu bar UI, global hotkey dispatch, IPC handler, termination cleanup, profile action orchestration |
+| `Sources/BootSession.swift` | Event-driven boot pipeline: staggered cold launch, cross-Space placement, overflow folding, background watcher, settle guard |
+| `Sources/ProfileManager.swift` | Profile persistence, zero-switch multi-Space recording, display matching, pre-boot validation & provisioning |
 | `Sources/SpaceInspector.swift` | Read-only SkyLight & CoreGraphics queries for displays, Spaces, and genuinely open windows |
-| `Sources/WindowController.swift` | Native Space navigation, cross-display bounce relocation, verified AX frame & z-order placement |
+| `Sources/SingleDisplayRelocator.swift` | Tiered, self-verifying single-display cross-Space window mover (silent SkyLight fast paths + Dock drag-switch + AX titlebar fallback) |
+| `Sources/SpaceProvisioner.swift` | Batched Mission Control Accessibility Space auto-provisioning (`Dock` & `WindowManager` dual-host) with SkyLight read-back |
+| `Sources/WindowController.swift` | Native Space navigation, cross-display bounce & single-display relocation, verified AX frame & z-order placement |
+| `Sources/PrivateFrameworks.swift` | Centralized runtime `dlopen`/`dlsym` symbol loader and SkyLight connection cache |
+| `Sources/AXHelpers.swift` | Type-safe `CFGetTypeID`-guarded Accessibility (`AXUIElement` / `AXValue`) attribute readers |
 | `Sources/AppLauncher.swift` | Universal LaunchServices cold launch, localized `AXMenuBar` *New Window* trigger, login-shell runner |
 | `Sources/HotKeyManager.swift` | Runtime-only Carbon global hotkeys (`⌥1`–`⌥9`, `⌥⇧B`) |
 | `Sources/HotkeyOrderStore.swift` | Per-profile and live hotkey ordering persistence + drag-and-drop editor window |
-| `Sources/SymbolicHotKeys.swift` | Reads user Mission Control shortcuts from `com.apple.symbolichotkeys.plist` |
+| `Sources/SymbolicHotKeys.swift` | Reads user Mission Control shortcuts from SkyLight's live hotkey table (with `CFPreferences` fallback) |
 | `Sources/StatusBarIcon.swift` | Vector CoreGraphics menu bar template icon + busy animation frames |
 | `Sources/NotificationService.swift` | Native `UNUserNotificationCenter` delivery using SpaceBoot's own App Icon |
 | `Sources/LoginItemService.swift` | Launch at Login via `SMAppService.mainApp` (default on, user-toggleable) |
@@ -228,8 +233,9 @@ git push origin v0.1.0
 
 ## Notes & Limitations
 
-- **Single-display vs. multi-display Space relocation**: macOS provides no public API to move an existing window between Spaces on the same display without disabling SIP. When two or more displays are connected, SpaceBoot moves windows across Spaces cleanly by briefly bouncing them through a helper display. On a single display, SpaceBoot switches to each target Space before launching its apps so windows open directly where they belong.
-- **Private read-only SkyLight queries**: SpaceBoot uses read-only `SkyLight.framework` symbols (`SLSCopyManagedDisplaySpaces`, `SLSCopySpacesForWindows`, `SLSCopyWindowsWithOptionsAndTags`) solely to inspect which Desktop Spaces exist and which windows are open on inactive Spaces. Because private macOS APIs can change across major OS releases, SpaceBoot degrades gracefully and logs diagnostics if a symbol is unavailable.
+- **Multi-display & single-display Space relocation (SIP enabled)**: When two or more displays are connected, SpaceBoot moves windows across Spaces via public Accessibility APIs by briefly bouncing them through a helper display. On a single display, SpaceBoot uses a self-verifying tiered relocation ladder (`SingleDisplayRelocator`): silent process-assign for single-window apps and bridged SkyLight operations when available on the host macOS, falling back cleanly to Dock-delegated drag-switch (`CoreDockSendDragWindowMessage`, zero mouse clicks / zero titlebar guessing) and finally AX-guarded titlebar dragging, verifying every move via read-back.
+- **Automatic Space provisioning & overflow fallback**: When a display has fewer Desktop Spaces than a profile requires, `SpaceProvisioner` opens Mission Control once and triggers the unlocalized `mc.spaces.add` Accessibility action per display (supporting both `Dock` on macOS 14–26 and `WindowManager` on macOS 27+). If macOS's 16-Space limit is reached or Mission Control cannot add a Space, overflow Spaces fold onto the last available Desktop Space instead of aborting the boot.
+- **Private framework symbols & graceful degradation**: SpaceBoot dynamically resolves `SkyLight` and `HIServices` symbols at runtime (`dlopen`/`dlsym`) and verifies every action via read-back so OS updates degrade cleanly down the fallback ladder instead of breaking. See `AGENTS.md` for full architectural invariants.
 
 ---
 

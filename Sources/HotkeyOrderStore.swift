@@ -150,10 +150,11 @@ final class HotkeyOrderStore {
     }
 
     func updateOrder(_ newKeys: [SpaceSlotKey]) {
+        var seen: Set<SpaceSlotKey> = []
+        let uniqueNew = newKeys.filter { seen.insert($0).inserted }
         // Keep unseen offline-monitor entries intact at the tail so unplugging a monitor doesn't erase its order.
-        let newSet = Set(newKeys)
-        let preservedOffline = savedOrder.filter { !newSet.contains($0) }
-        savedOrder = newKeys + preservedOffline
+        let preservedOffline = savedOrder.filter { !seen.contains($0) }
+        savedOrder = uniqueNew + preservedOffline
         save()
     }
 
