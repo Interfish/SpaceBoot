@@ -36,6 +36,7 @@ enum SpaceBootConfig {
 
     // Automatic Mission Control Space provisioning (see SpaceProvisioner).
     static let missionControlOpenTimeoutSeconds: TimeInterval = 2.5
+    static let missionControlPrimaryOpenTimeoutSeconds: TimeInterval = 1.0
     static let missionControlOpenSettleMicros: useconds_t = 120_000
     static let missionControlCloseTimeoutSeconds: TimeInterval = 1.5
     static let missionControlAddSpaceTimeoutSeconds: TimeInterval = 1.8
@@ -293,6 +294,7 @@ struct AXWindowMeta {
     let role: String
     let subrole: String
     let title: String
+    let logicalFrame: WindowRect?
     let isSizeSettable: Bool
     let isPositionSettable: Bool
     let isMinimized: Bool

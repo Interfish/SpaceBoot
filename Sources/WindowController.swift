@@ -74,11 +74,20 @@ final class WindowController: SingleDisplayRelocationHost {
 
         let isMinimized = AXHelpers.boolAttribute(axWindow, kAXMinimizedAttribute) ?? false
         let isFullScreen = AXHelpers.boolAttribute(axWindow, "AXFullScreen") ?? false
+        let logicalFrame = AXHelpers.frame(of: axWindow).map { rect in
+            WindowRect(
+                x: Int(rect.origin.x.rounded()),
+                y: Int(rect.origin.y.rounded()),
+                width: Int(rect.width.rounded()),
+                height: Int(rect.height.rounded())
+            )
+        }
 
         return AXWindowMeta(
             role: role,
             subrole: subrole,
             title: title,
+            logicalFrame: logicalFrame,
             isSizeSettable: sizeSettable.boolValue,
             isPositionSettable: posSettable.boolValue,
             isMinimized: isMinimized,
@@ -124,13 +133,15 @@ final class WindowController: SingleDisplayRelocationHost {
                 return false
             }
             if expectsLargeWindow {
+                let effectiveWidth = meta.logicalFrame?.width ?? win.frame.width
+                let effectiveHeight = meta.logicalFrame?.height ?? win.frame.height
                 if !meta.isSizeSettable && !meta.isFullScreen {
-                    logFilterOnce(win.windowId, "Filter non-resizable splash wid=\(win.windowId) app=\(win.appName) size=\(win.frame.width)x\(win.frame.height)")
+                    logFilterOnce(win.windowId, "Filter non-resizable splash wid=\(win.windowId) app=\(win.appName) size=\(effectiveWidth)x\(effectiveHeight)")
                     return false
                 }
-                if win.frame.width < SpaceBootConfig.splashFilterMinWidth ||
-                   win.frame.height < SpaceBootConfig.splashFilterMinHeight {
-                    logFilterOnce(win.windowId, "Filter small splash wid=\(win.windowId) app=\(win.appName) size=\(win.frame.width)x\(win.frame.height) expected=\(expectedFrame.width)x\(expectedFrame.height)")
+                if effectiveWidth < SpaceBootConfig.splashFilterMinWidth ||
+                   effectiveHeight < SpaceBootConfig.splashFilterMinHeight {
+                    logFilterOnce(win.windowId, "Filter small splash wid=\(win.windowId) app=\(win.appName) size=\(effectiveWidth)x\(effectiveHeight) expected=\(expectedFrame.width)x\(expectedFrame.height)")
                     return false
                 }
             }

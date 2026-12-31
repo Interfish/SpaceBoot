@@ -20,18 +20,20 @@ struct SpaceProvisionResult {
 }
 
 /// Automatically provisions missing native Desktop Spaces before a boot begins using Mission Control's
-/// Accessibility tree (`mc.spaces.add`), with SIP enabled and zero Dock code injection.
+/// Accessibility tree (`mc.display` → `mc.spaces` → `mc.spaces.add`), with SIP enabled and zero Dock code injection.
 ///
-/// Supports both:
-/// - macOS 14–26 where Mission Control AX lives inside `com.apple.dock`, and
-/// - macOS 27+ where Mission Control AX may move to `com.apple.WindowManager`.
+/// Discovers Mission Control structurally without OS-version checks so it handles both:
+/// - macOS 27+ (`com.apple.WindowManager`), where `mc.display` groups are direct children of `AXApplication`
+///   (and `com.apple.dock` may expose no `mc` group or an empty stub), and
+/// - macOS 14–26 (`com.apple.dock`), where `mc.display` groups live inside an `mc` container group.
 ///
 /// All missing Spaces across all displays are added inside a single open/close Mission Control session
 /// (~0.5–0.9s total), verified via SkyLight `SpaceInspector.listDisplays()`, and Mission Control is
-/// unconditionally dismissed before returning so boot window placement runs on a clean Desktop.
+/// unconditionally dismissed (including defensive visual-scaling dismissal if AX layout changes on a future
+/// macOS) before returning so boot window placement always runs on a clean Desktop.
 final class SpaceProvisioner {
     private enum Constants {
-        static let hostBundleIds = ["com.apple.dock", "com.apple.WindowManager"]
+        static let hostBundleIds = ["com.apple.WindowManager", "com.apple.dock"]
         static let exposeAwakeNotification = "com.apple.expose.awake" as CFString
 
         static let rootIdentifier = "mc"
@@ -41,9 +43,18 @@ final class SpaceProvisioner {
 
         static let escapeKeyCode: CGKeyCode = 53
         static let keyPressMicros: useconds_t = 35_000
-        static let maxAddButtonSearchDepth = 4
+        static let maxSpacesBarSearchDepth = 2
+        static let maxDisplaySearchDepth = 4
         static let maxPressAttemptsPerSpace = 2
         static let displayFrameMatchTolerancePx: Double = 40.0
+
+        static let maxVisualScaleSamples = 6
+        static let baselineMinLogicalWidth: Double = 300.0
+        static let baselineMinLogicalHeight: Double = 200.0
+        static let baselineUnscaledRatio: Double = 0.90
+        static let missionControlScaledRatio: Double = 0.80
+        static let visualSettleTimeoutSeconds: TimeInterval = 1.0
+        static let visualSettlePostMicros: useconds_t = 150_000
     }
 
     private struct ProvisionRequest {
@@ -54,7 +65,13 @@ final class SpaceProvisioner {
         let toCreate: Int
     }
 
-    private typealias CoreDockSendNotificationFn = @convention(c) (CFString, UnsafeMutableRawPointer?) -> Void
+    private struct WindowSizeSample {
+        let windowId: Int
+        let logicalWidth: Double
+        let logicalHeight: Double
+    }
+
+    private typealias CoreDockSendNotificationFn = @convention(c) (CFString, UnsafeMutableRawPointer?) -> Int32
 
     private let inspector: SpaceInspector
     private let sendDockNotification: CoreDockSendNotificationFn?
@@ -95,7 +112,7 @@ final class SpaceProvisioner {
         SpaceBootLogger.log("SpaceProvisioner: provisioning missing Desktop Spaces [\(summary)]")
 
         var totalAdded = 0
-        withMissionControlSession { host in
+        withMissionControlSession {
             for req in requests {
                 guard !isCancelled() else {
                     SpaceBootLogger.log("SpaceProvisioner: cancelled mid-provisioning")
@@ -105,7 +122,7 @@ final class SpaceProvisioner {
                     SpaceBootLogger.log("SpaceProvisioner: Mission Control was dismissed externally; aborting remaining displays")
                     break
                 }
-                totalAdded += createSpaces(for: req, host: host, isCancelled: isCancelled)
+                totalAdded += createSpaces(for: req, isCancelled: isCancelled)
             }
         }
 
@@ -210,31 +227,60 @@ final class SpaceProvisioner {
 
     // MARK: - Mission Control Session Lifecycle
 
-    /// Opens Mission Control (if not already open), invokes `body` with the resolved Mission Control AX host,
-    /// and unconditionally dismisses Mission Control before returning so boot never runs over an open overlay.
-    private func withMissionControlSession(_ body: (AXUIElement) -> Void) {
-        // Register cleanup BEFORE opening Mission Control so every exit path dismisses it cleanly.
+    /// Opens Mission Control (if not already open), invokes `body`, and unconditionally dismisses Mission Control
+    /// and waits for the desktop zoom-out animation to finish before returning so boot never runs over an overlay.
+    private func withMissionControlSession(_ body: () -> Void) {
+        let baseline = captureUnscaledWindowBaseline()
+        var didRequestOpen = false
+        var everObservedAXOpen = isMissionControlOpen()
+
+        // Register cleanup BEFORE opening Mission Control so every exit path leaves a clean Desktop.
         defer {
             if isMissionControlOpen() {
-                dismissMissionControl()
+                dismissMissionControl(baseline: baseline)
+            } else if didRequestOpen && !everObservedAXOpen {
+                // If AX discovery failed (e.g. a future macOS renamed Mission Control identifiers) but Mission
+                // Control opened visually, dismiss it defensively via Escape so boot never runs over thumbnails.
+                if hasMissionControlThumbnailScaling(baseline: baseline) || baseline.isEmpty {
+                    SpaceBootLogger.log("SpaceProvisioner: Mission Control AX tree was not detected; sending Escape defensively")
+                    postKeyPress(Constants.escapeKeyCode)
+                    waitForVisualSettle(baseline: baseline)
+                }
+            } else if didRequestOpen {
+                waitForVisualSettle(baseline: baseline)
             }
         }
 
-        if !isMissionControlOpen() {
-            openMissionControl()
+        if !everObservedAXOpen {
+            didRequestOpen = true
+            let usedDockNotification = openMissionControlPrimary()
+            let primaryTimeout = usedDockNotification
+                ? min(SpaceBootConfig.missionControlPrimaryOpenTimeoutSeconds, SpaceBootConfig.missionControlOpenTimeoutSeconds)
+                : SpaceBootConfig.missionControlOpenTimeoutSeconds
+
+            if waitForMissionControlOpen(timeout: primaryTimeout) {
+                everObservedAXOpen = true
+            } else if usedDockNotification && !hasMissionControlThumbnailScaling(baseline: baseline) {
+                // `CoreDockSendNotification` can occasionally be dropped during transient focus states; fall back
+                // to launching Mission Control.app only when visual scaling confirms it did not already open.
+                let remaining = max(0.5, SpaceBootConfig.missionControlOpenTimeoutSeconds - primaryTimeout)
+                SpaceBootLogger.log("SpaceProvisioner: retrying Mission Control open via Mission Control.app")
+                launchMissionControlApp()
+                everObservedAXOpen = waitForMissionControlOpen(timeout: remaining)
+            }
         }
 
-        guard let host = waitForMissionControlRoot(timeout: SpaceBootConfig.missionControlOpenTimeoutSeconds) else {
-            SpaceBootLogger.log("SpaceProvisioner: Mission Control AX root did not appear within timeout")
+        guard everObservedAXOpen else {
+            SpaceBootLogger.log("SpaceProvisioner: Mission Control AX display groups did not appear within timeout")
+            logMissionControlDiagnosticSummary()
             return
         }
         usleep(SpaceBootConfig.missionControlOpenSettleMicros)
-        body(host)
+        body()
     }
 
     private func createSpaces(
         for req: ProvisionRequest,
-        host: AXUIElement,
         isCancelled: () -> Bool
     ) -> Int {
         var added = 0
@@ -256,8 +302,7 @@ final class SpaceProvisioner {
                 displayUUID: req.displayUUID,
                 displayName: req.displayName,
                 displayFrame: req.cgFrame,
-                beforeCount: beforeCount,
-                host: host
+                beforeCount: beforeCount
             )
             if created {
                 added += 1
@@ -273,8 +318,7 @@ final class SpaceProvisioner {
         displayUUID: String,
         displayName: String,
         displayFrame: CGRect,
-        beforeCount: Int,
-        host: AXUIElement
+        beforeCount: Int
     ) -> Bool {
         for attempt in 1...Constants.maxPressAttemptsPerSpace {
             // Re-check live count before retrying in case attempt 1 landed right after its timeout.
@@ -283,7 +327,6 @@ final class SpaceProvisioner {
             }
 
             guard let addButton = findAddSpaceButton(
-                in: host,
                 displayUUID: displayUUID,
                 displayFrame: displayFrame
             ) else {
@@ -321,12 +364,21 @@ final class SpaceProvisioner {
         return liveDesktopCount(for: displayUUID) > beforeCount
     }
 
-    private func openMissionControl() {
+    /// Triggers Mission Control via `CoreDockSendNotification` when available (returns `true`),
+    /// otherwise launches `Mission Control.app` directly (returns `false`).
+    private func openMissionControlPrimary() -> Bool {
         if let send = sendDockNotification {
-            send(Constants.exposeAwakeNotification, nil)
-            return
+            let status = send(Constants.exposeAwakeNotification, nil)
+            if status == 0 {
+                return true
+            }
+            SpaceBootLogger.log("SpaceProvisioner: CoreDockSendNotification returned status=\(status); falling back to Mission Control.app")
         }
-        // Fallback when HIServices symbol is unavailable: launch Mission Control app bundle directly.
+        launchMissionControlApp()
+        return false
+    }
+
+    private func launchMissionControlApp() {
         let mcURL = URL(fileURLWithPath: "/System/Applications/Mission Control.app")
         let config = NSWorkspace.OpenConfiguration()
         config.activates = false
@@ -334,19 +386,16 @@ final class SpaceProvisioner {
     }
 
     /// Idempotently closes Mission Control using Escape first (never accidentally re-opens if already closing),
-    /// falling back to the Dock expose toggle only if Escape did not dismiss it.
-    private func dismissMissionControl() {
+    /// falling back to the Dock expose toggle only if Escape did not dismiss it, then waits for visual un-scaling.
+    private func dismissMissionControl(baseline: [WindowSizeSample]) {
         postKeyPress(Constants.escapeKeyCode)
-        if waitForMissionControlClosed(timeout: SpaceBootConfig.missionControlCloseTimeoutSeconds) {
-            usleep(SpaceBootConfig.missionControlCloseSettleMicros)
-            return
+        if !waitForMissionControlClosed(timeout: SpaceBootConfig.missionControlCloseTimeoutSeconds) {
+            if isMissionControlOpen(), let send = sendDockNotification {
+                _ = send(Constants.exposeAwakeNotification, nil)
+                _ = waitForMissionControlClosed(timeout: SpaceBootConfig.missionControlCloseTimeoutSeconds)
+            }
         }
-
-        if isMissionControlOpen(), let send = sendDockNotification {
-            send(Constants.exposeAwakeNotification, nil)
-            _ = waitForMissionControlClosed(timeout: SpaceBootConfig.missionControlCloseTimeoutSeconds)
-        }
-        usleep(SpaceBootConfig.missionControlCloseSettleMicros)
+        waitForVisualSettle(baseline: baseline)
     }
 
     private func postKeyPress(_ keyCode: CGKeyCode) {
@@ -361,18 +410,18 @@ final class SpaceProvisioner {
     }
 
     private func isMissionControlOpen() -> Bool {
-        findMissionControlRoot() != nil
+        !findMissionControlDisplayGroups().isEmpty
     }
 
-    private func waitForMissionControlRoot(timeout: TimeInterval) -> AXUIElement? {
+    private func waitForMissionControlOpen(timeout: TimeInterval) -> Bool {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
-            if let root = findMissionControlRoot() {
-                return root
+            if isMissionControlOpen() {
+                return true
             }
             usleep(SpaceBootConfig.missionControlPollMicros)
         }
-        return findMissionControlRoot()
+        return isMissionControlOpen()
     }
 
     private func waitForMissionControlClosed(timeout: TimeInterval) -> Bool {
@@ -386,30 +435,116 @@ final class SpaceProvisioner {
         return !isMissionControlOpen()
     }
 
-    private func findMissionControlRoot() -> AXUIElement? {
-        for bundleId in Constants.hostBundleIds {
-            for app in NSRunningApplication.runningApplications(withBundleIdentifier: bundleId) {
-                let axApp = AXUIElementCreateApplication(app.processIdentifier)
-                for child in AXHelpers.children(of: axApp) {
-                    if AXHelpers.stringAttribute(child, kAXIdentifierAttribute) == Constants.rootIdentifier {
-                        return child
-                    }
+    // MARK: - Visual Thumbnail Scaling Guards
+
+    /// Captures currently onscreen normal windows whose CoreGraphics bounds match their logical AX size
+    /// (excluding pre-scaled thumbnails such as Stage Manager side strips).
+    private func captureUnscaledWindowBaseline() -> [WindowSizeSample] {
+        var samples: [WindowSizeSample] = []
+        for win in inspector.listOnscreenUserWindows() {
+            guard win.rect.width >= SpaceBootConfig.minimumWindowWidth,
+                  win.rect.height >= SpaceBootConfig.minimumWindowHeight else { continue }
+            guard let axWin = AXHelpers.windowElement(windowId: win.windowId, pid: win.pid),
+                  let axFrame = AXHelpers.frame(of: axWin),
+                  axFrame.width >= Constants.baselineMinLogicalWidth,
+                  axFrame.height >= Constants.baselineMinLogicalHeight else { continue }
+            if win.rect.width >= axFrame.width * Constants.baselineUnscaledRatio &&
+               win.rect.height >= axFrame.height * Constants.baselineUnscaledRatio {
+                samples.append(WindowSizeSample(
+                    windowId: win.windowId,
+                    logicalWidth: axFrame.width,
+                    logicalHeight: axFrame.height
+                ))
+                if samples.count >= Constants.maxVisualScaleSamples {
+                    break
                 }
             }
         }
-        return nil
+        return samples
     }
 
-    // MARK: - AX Tree Navigation (mc -> mc.display -> mc.spaces -> mc.spaces.add)
+    /// True if any window that was unscaled before we opened Mission Control is currently shrunk below 80%
+    /// of its logical AX dimensions (the geometric signature of Mission Control overview thumbnails).
+    private func hasMissionControlThumbnailScaling(baseline: [WindowSizeSample]) -> Bool {
+        hasScaledWindow(in: baseline, threshold: Constants.missionControlScaledRatio)
+    }
+
+    private func hasScaledWindow(in baseline: [WindowSizeSample], threshold: Double) -> Bool {
+        guard !baseline.isEmpty else { return false }
+        let onscreenById = Dictionary(
+            inspector.listOnscreenUserWindows().map { ($0.windowId, $0.rect) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        for sample in baseline {
+            guard let rect = onscreenById[sample.windowId] else { continue }
+            if rect.width < sample.logicalWidth * threshold &&
+               rect.height < sample.logicalHeight * threshold {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Waits for Mission Control's zoom-out animation to restore onscreen window frames before boot starts.
+    private func waitForVisualSettle(baseline: [WindowSizeSample]) {
+        guard !baseline.isEmpty else {
+            usleep(SpaceBootConfig.missionControlCloseSettleMicros)
+            return
+        }
+        let deadline = Date().addingTimeInterval(Constants.visualSettleTimeoutSeconds)
+        while Date() < deadline {
+            if !hasScaledWindow(in: baseline, threshold: Constants.baselineUnscaledRatio) {
+                usleep(Constants.visualSettlePostMicros)
+                return
+            }
+            usleep(SpaceBootConfig.missionControlPollMicros)
+        }
+        usleep(Constants.visualSettlePostMicros)
+    }
+
+    // MARK: - AX Tree Navigation (WindowManager & Dock -> mc.display -> mc.spaces -> mc.spaces.add)
+
+    /// Structurally locates live `mc.display` groups across Mission Control host processes without OS checks.
+    private func findMissionControlDisplayGroups() -> [AXUIElement] {
+        for bundleId in Constants.hostBundleIds {
+            for app in NSRunningApplication.runningApplications(withBundleIdentifier: bundleId) {
+                let axApp = AXUIElementCreateApplication(app.processIdentifier)
+                let groups = extractDisplayGroups(from: axApp)
+                if !groups.isEmpty {
+                    return groups
+                }
+            }
+        }
+        return []
+    }
+
+    /// Extracts `mc.display` groups from either:
+    /// - direct children of `AXApplication` (macOS 27+ `com.apple.WindowManager`), or
+    /// - children of an `mc` container group (macOS 14–26 `com.apple.dock`), skipping any empty `mc` stub.
+    private func extractDisplayGroups(from axApp: AXUIElement) -> [AXUIElement] {
+        let topLevel = AXHelpers.children(of: axApp)
+        let direct = topLevel.filter {
+            AXHelpers.stringAttribute($0, kAXIdentifierAttribute) == Constants.displayIdentifier
+        }
+        if !direct.isEmpty {
+            return direct
+        }
+        for child in topLevel where AXHelpers.stringAttribute(child, kAXIdentifierAttribute) == Constants.rootIdentifier {
+            let nested = AXHelpers.children(of: child).filter {
+                AXHelpers.stringAttribute($0, kAXIdentifierAttribute) == Constants.displayIdentifier
+            }
+            if !nested.isEmpty {
+                return nested
+            }
+        }
+        return []
+    }
 
     private func findAddSpaceButton(
-        in mcRoot: AXUIElement,
         displayUUID: String,
         displayFrame: CGRect
     ) -> AXUIElement? {
-        let displayGroups = AXHelpers.children(of: mcRoot).filter {
-            AXHelpers.stringAttribute($0, kAXIdentifierAttribute) == Constants.displayIdentifier
-        }
+        let displayGroups = findMissionControlDisplayGroups()
         guard let matchedDisplay = resolveDisplayGroup(
             displayGroups,
             displayUUID: displayUUID,
@@ -418,21 +553,23 @@ final class SpaceProvisioner {
             return nil
         }
 
-        // Fast path: standard `mc.display -> mc.spaces -> mc.spaces.add` hierarchy.
-        // If `mc.spaces` itself is present without `mc.spaces.add`, skip BFS (e.g. macOS 16-Space limit reached).
+        // Fast path: locate `mc.spaces` and search only inside the Spaces bar (depth 2 covers both
+        // `mc.spaces -> mc.spaces.add` and `mc.spaces -> mc.spaces.list -> mc.spaces.add`), skipping window thumbnails.
         if let spacesBar = AXHelpers.children(of: matchedDisplay).first(where: {
             AXHelpers.stringAttribute($0, kAXIdentifierAttribute) == Constants.spacesIdentifier
         }) {
-            return AXHelpers.children(of: spacesBar).first(where: {
-                AXHelpers.stringAttribute($0, kAXIdentifierAttribute) == Constants.addButtonIdentifier
-            })
+            return findElementByIdentifier(
+                Constants.addButtonIdentifier,
+                under: spacesBar,
+                maxDepth: Constants.maxSpacesBarSearchDepth
+            )
         }
 
         // Fallback bounded BFS in case a future macOS wraps `mc.spaces` inside an intermediate container.
         return findElementByIdentifier(
             Constants.addButtonIdentifier,
             under: matchedDisplay,
-            maxDepth: Constants.maxAddButtonSearchDepth
+            maxDepth: Constants.maxDisplaySearchDepth
         )
     }
 
@@ -484,6 +621,24 @@ final class SpaceProvisioner {
             }
         }
         return nil
+    }
+
+    private func logMissionControlDiagnosticSummary() {
+        var hostSummaries: [String] = []
+        for bundleId in Constants.hostBundleIds {
+            for app in NSRunningApplication.runningApplications(withBundleIdentifier: bundleId) {
+                let axApp = AXUIElementCreateApplication(app.processIdentifier)
+                let children = AXHelpers.children(of: axApp).prefix(6).map { child -> String in
+                    let role = AXHelpers.stringAttribute(child, kAXRoleAttribute) ?? "?"
+                    let ident = AXHelpers.stringAttribute(child, kAXIdentifierAttribute) ?? ""
+                    return ident.isEmpty ? role : "\(role)(\(ident))"
+                }
+                hostSummaries.append("\(bundleId):[\(children.joined(separator: ","))]")
+            }
+        }
+        if !hostSummaries.isEmpty {
+            SpaceBootLogger.log("SpaceProvisioner: AX host snapshot \(hostSummaries.joined(separator: " "))")
+        }
     }
 
     private func frameDistance(_ a: CGRect, _ b: CGRect) -> Double {
